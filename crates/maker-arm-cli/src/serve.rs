@@ -8,6 +8,7 @@
 //! waiting for the motors: once every motor announced its power-up on extended id 0x7FFE
 //! and answered for `RECOVER`, the daemon disables and is released by itself. It never enables by itself.
 
+use crate::telemetry::Recorder;
 use maker_arm::kinematics::ARM_DOF;
 use maker_arm::tracking::{Push, Row, TrackingController, TrackingShared, ROW};
 use maker_arm::{
@@ -1152,6 +1153,29 @@ mod grip_tests {
     }
 }
 
+/// What the run was made with: the files as the daemon read them, for the lab's converter.
+fn telemetry_header(o: &ServeOptions, digest: u64) -> serde_json::Value {
+    let file = |p: Option<&Path>| -> serde_json::Value {
+        p.and_then(|p| std::fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or(serde_json::Value::Null)
+    };
+    let dynamics = file(Some(&o.dynamics));
+    serde_json::json!({
+        "k": "header",
+        "version": 1,
+        "maker_arm_cli": env!("CARGO_PKG_VERSION"),
+        "interface": o.interface,
+        "digest": format!("{digest:016x}"),
+        "profile": file(o.profile.as_deref()),
+        "params": file(o.params.as_deref()),
+        "dynamics_path": o.dynamics.display().to_string(),
+        "dynamics_provenance": dynamics["provenance"],
+        "residual_path": o.residual.as_ref().map(|p| p.display().to_string()),
+        "rt": o.rt,
+    })
+}
+
 pub fn run(o: &ServeOptions, check: bool) -> Result<(), String> {
     let Loaded {
         config,
@@ -1218,6 +1242,12 @@ pub fn run(o: &ServeOptions, check: bool) -> Result<(), String> {
     if SIGNALED.load(Ordering::Relaxed) {
         return Err("interrupted before the motors were enabled".into());
     }
+    // Before the enable: a refused path leaves the motors as they were.
+    let mut recorder = o
+        .telemetry
+        .as_deref()
+        .map(|p| Recorder::create(p, &telemetry_header(o, digest)))
+        .transpose()?;
     let rt = o.rt.then_some(RT);
     let (arm, shared) = start(session, ctrl, rt, true).map_err(|e| {
         let support = if e.torque {
@@ -1298,10 +1328,13 @@ pub fn run(o: &ServeOptions, check: bool) -> Result<(), String> {
             }
         }
         let mut st = d.lock();
-        let clamped = st.arm.as_ref().map_or(0, |a| {
-            let (records, _) = a.drain();
-            records.iter().filter(|r| r.clamped).count()
-        });
+        let (records, dropped) = st.arm.as_ref().map_or((vec![], 0), RunningArm::drain);
+        let clamped = records.iter().filter(|r| r.clamped).count();
+        if let Some(rec) = recorder.as_mut() {
+            let (trk, trk_dropped) = st.shared.drain();
+            rec.drain(&records, dropped, &trk, trk_dropped);
+            rec.mode(mode_name(st.mode));
+        }
         st.clamped = st
             .clamped
             .saturating_add(u32::try_from(clamped).unwrap_or(u32::MAX));

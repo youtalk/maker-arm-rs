@@ -26,6 +26,8 @@ pub struct ServeOptions {
     pub rt: bool,
     pub socket: Option<PathBuf>,
     pub persist: bool,
+    /// Record every drained tick to this file (JSON Lines). Not in the digest.
+    pub telemetry: Option<PathBuf>,
 }
 
 /// `sim` and the `vcan` interfaces have no motors, so URDF-frame limits are fine there.
@@ -691,6 +693,7 @@ mod tests {
             rt: false,
             socket: None,
             persist: false,
+            telemetry: None,
         }
     }
 

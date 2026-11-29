@@ -8,6 +8,7 @@ use maker_arm_cli::files::ServeOptions;
 use maker_arm_transport::{BusLock, CanBackend};
 
 mod serve;
+mod telemetry;
 
 #[derive(Parser)]
 #[command(
@@ -152,6 +153,9 @@ enum Command {
         /// Load and check the files, print their digest and exit; opens no bus
         #[arg(long)]
         check: bool,
+        /// Record every tick of the loop and the tracking controller to this new file
+        #[arg(long)]
+        telemetry: Option<PathBuf>,
     },
 }
 
@@ -207,6 +211,7 @@ fn main() -> Result<(), String> {
         socket,
         persist,
         check,
+        telemetry,
     } = cli.command
     {
         if cli.can.is_some() || cli.sim {
@@ -227,6 +232,7 @@ fn main() -> Result<(), String> {
             rt,
             socket,
             persist,
+            telemetry,
         };
         return serve::run(&o, check);
     }

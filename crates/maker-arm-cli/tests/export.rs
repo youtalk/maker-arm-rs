@@ -103,6 +103,7 @@ fn serve_options(interface: &str, profile: &Path, dynamics: &Path) -> ServeOptio
         rt: false,
         socket: None,
         persist: false,
+        telemetry: None,
     }
 }
 
