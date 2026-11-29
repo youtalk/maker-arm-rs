@@ -566,6 +566,7 @@ pub fn params_from_json(v: &Value) -> Result<TrackingParams, String> {
             "contact" => p.contact = flag(x, k)?,
             "dob" => p.dob = flag(x, k)?,
             "dob_f" => p.dob_f = num(x, k)?,
+            "motion_ff" => p.motion_ff = flag(x, k)?,
             other => return Err(format!("unknown tracking parameter {other}")),
         }
     }

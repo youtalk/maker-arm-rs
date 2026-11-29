@@ -35,6 +35,7 @@ fn params_from_dict(d: &Bound<'_, PyDict>) -> PyResult<TrackingParams> {
             "contact" => p.contact = value.extract()?,
             "dob" => p.dob = value.extract()?,
             "dob_f" => p.dob_f = value.extract()?,
+            "motion_ff" => p.motion_ff = value.extract()?,
             other => {
                 return Err(PyValueError::new_err(format!(
                     "unknown tracking parameter {other}"
