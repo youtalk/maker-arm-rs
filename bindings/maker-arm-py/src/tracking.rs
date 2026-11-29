@@ -36,8 +36,19 @@ fn params_from_dict(d: &Bound<'_, PyDict>) -> PyResult<TrackingParams> {
             "dob" => p.dob = value.extract()?,
             "dob_f" => p.dob_f = value.extract()?,
             "motion_ff" => p.motion_ff = value.extract()?,
-            "ripple_n" => p.ripple_n = value.extract()?,
-            "ripple" => p.ripple = value.extract()?,
+            "ripple" => {
+                // Six joints, each a list of up to RIPPLE_LINES [cycles per turn, sin, cos].
+                let rows: Vec<Vec<[f64; 3]>> = value.extract()?;
+                if rows.len() != p.ripple.len() || rows.iter().any(|r| r.len() > p.ripple[0].len())
+                {
+                    return Err(PyValueError::new_err(
+                        "ripple: expected 6 lists of at most 4 [cycles, sin, cos] lines",
+                    ));
+                }
+                for (out, row) in p.ripple.iter_mut().zip(&rows) {
+                    out[..row.len()].copy_from_slice(row);
+                }
+            }
             "ripple_lead" => p.ripple_lead = value.extract()?,
             other => {
                 return Err(PyValueError::new_err(format!(
