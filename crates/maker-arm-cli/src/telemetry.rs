@@ -109,7 +109,7 @@ impl Recorder {
         for t in trk {
             self.line(&json!({
                 "k": "t", "tick_t": t.tick_t, "gate": t.gate, "r": t.r, "offset": t.offset,
-                "q_r": t.q_r, "tau_ff": t.tau_ff, "tau_dob": t.tau_dob, "tau_res": t.tau_res,
+                "q_r": t.q_r, "tau_ff": t.tau_ff, "tau_dob": t.tau_dob, "tau_res": t.tau_res, "tau_rip": t.tau_rip,
                 "residual_skips": t.residual_skips,
             }));
         }

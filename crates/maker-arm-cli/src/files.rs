@@ -569,6 +569,15 @@ pub fn params_from_json(v: &Value) -> Result<TrackingParams, String> {
             "dob" => p.dob = flag(x, k)?,
             "dob_f" => p.dob_f = num(x, k)?,
             "motion_ff" => p.motion_ff = flag(x, k)?,
+            "ripple_n" => p.ripple_n = fixed(x, k)?,
+            "ripple_lead" => p.ripple_lead = num(x, k)?,
+            "ripple" => {
+                let rows = x.as_array().filter(|a| a.len() == p.ripple.len());
+                let rows = rows.ok_or("ripple: expected 6 rows of [sin 1, cos 1, sin 2, cos 2]")?;
+                for (out, row) in p.ripple.iter_mut().zip(rows) {
+                    *out = fixed(row, k)?;
+                }
+            }
             other => return Err(format!("unknown tracking parameter {other}")),
         }
     }
