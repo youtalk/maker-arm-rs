@@ -61,6 +61,9 @@ pub struct TrackingParams {
     pub dob: bool,
     /// Corner of the compensation's low-pass (Hz).
     pub dob_f: f64,
+    /// False drops the inertial, Coriolis, friction, residual and velocity feed-forward and
+    /// keeps the gravity term only: the bench's rung B1, for a real-arm A/B of the sway.
+    pub motion_ff: bool,
 }
 
 impl Default for TrackingParams {
@@ -80,6 +83,7 @@ impl Default for TrackingParams {
             contact: true,
             dob: false,
             dob_f: 5.0, // INITIAL: session 6 picks it from the bench sweep
+            motion_ff: true,
         }
     }
 }
@@ -755,6 +759,11 @@ impl Controller for TrackingController {
         let full = self.dynamics.inverse(&q_r, &dq_r, &self.ddq_d);
         let fr = self.dynamics.friction(&dq_r);
         let mut tau_ff = [0.0; ARM_DOF];
+        let ff = if self.params.motion_ff {
+            self.gate
+        } else {
+            0.0
+        };
         let mut cmd = Vec::with_capacity(ROW);
         for j in 0..ARM_DOF {
             // The residual is gated like friction; without one the sum is main's, bit for bit.
@@ -763,7 +772,7 @@ impl Controller for TrackingController {
             } else {
                 full[j] - g_r[j] + fr[j]
             };
-            tau_ff[j] = g_r[j] + self.gate * model;
+            tau_ff[j] = g_r[j] + ff * model;
             let pos = if self.params.contact {
                 let e = self.params.e_max[j];
                 q[j] + (q_r[j] - q[j]).clamp(-e, e)
@@ -772,7 +781,7 @@ impl Controller for TrackingController {
             };
             cmd.push(JointCommand {
                 pos,
-                vel: self.gate * dq_r[j],
+                vel: ff * dq_r[j],
                 kp: self.kp[j],
                 kd: self.kd[j],
                 // With dob off the command is tau_ff itself, so not even a -0.0 changes.
@@ -937,6 +946,26 @@ mod tests {
             prev = c.q_d[0];
         }
         assert!((c.q_d[0] - 0.1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn motion_ff_off_keeps_the_gravity_term_only() {
+        // The vertical model has G = 0, so with motion_ff off the command torque is 0.
+        let run = |motion_ff: bool| {
+            let mut c = ctrl(TrackingParams {
+                motion_ff,
+                ..free()
+            });
+            c.shared()
+                .push(Push::new(0.0, 0.01, ramp(0.5, 0.0, 0.01, 100)).unwrap());
+            (0..=200)
+                .map(|k| c.update(&at_rest(k as f64 * H), H))
+                .map(|out| (out[0].tau.abs(), out[0].vel.abs()))
+                .fold((0.0f64, 0.0f64), |a, b| (a.0.max(b.0), a.1.max(b.1)))
+        };
+        let (tau_on, vel_on) = run(true);
+        assert!(tau_on > 1e-6 && vel_on > 0.1, "on: {tau_on} {vel_on}");
+        assert_eq!(run(false), (0.0, 0.0));
     }
 
     #[test]
