@@ -167,8 +167,7 @@ impl TrackingParams {
             }
         }
         positive("dob_f", self.dob_f)?;
-        for j in 0..ARM_DOF {
-            let lines = &self.ripple[j];
+        for (j, lines) in self.ripple.iter().enumerate() {
             if let Some(l) = lines.iter().find(|l| !(l[0].is_finite() && l[0] >= 0.0)) {
                 return Err(TrackingError::Param {
                     name: "ripple",
