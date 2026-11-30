@@ -569,6 +569,19 @@ pub fn params_from_json(v: &Value) -> Result<TrackingParams, String> {
             "dob" => p.dob = flag(x, k)?,
             "dob_f" => p.dob_f = num(x, k)?,
             "motion_ff" => p.motion_ff = flag(x, k)?,
+            "ripple_lead" => p.ripple_lead = num(x, k)?,
+            "ripple" => {
+                // Six joints, each a list of up to RIPPLE_LINES [cycles per turn, sin, cos].
+                let rows = x.as_array().filter(|a| a.len() == p.ripple.len());
+                let rows = rows.ok_or("ripple: expected 6 lists of [cycles, sin, cos] lines")?;
+                for (out, row) in p.ripple.iter_mut().zip(rows) {
+                    let lines = row.as_array().filter(|a| a.len() <= out.len());
+                    let lines = lines.ok_or("ripple: a joint has at most 4 lines")?;
+                    for (line, v) in out.iter_mut().zip(lines) {
+                        *line = fixed(v, k)?;
+                    }
+                }
+            }
             other => return Err(format!("unknown tracking parameter {other}")),
         }
     }
@@ -908,5 +921,21 @@ mod tests {
     fn residual_refuses_an_unknown_field() {
         let e = residual_from_json(&json!({"layer": []})).err().unwrap();
         assert!(e.contains("layer"), "{e}");
+    }
+
+    #[test]
+    fn ripple_lines_load_and_a_fifth_line_is_refused() {
+        let line = json!([140.0, 0.1, -0.05]);
+        let mut rows = vec![json!([]); 6];
+        rows[0] = json!([line, [240.0, 0.02, 0.0]]);
+        let p = params_from_json(&json!({"ripple": rows, "ripple_lead": 0.008})).unwrap();
+        assert_eq!(p.ripple[0][0], [140.0, 0.1, -0.05]);
+        assert_eq!(p.ripple[0][1], [240.0, 0.02, 0.0]);
+        assert_eq!(p.ripple[0][2], [0.0; 3]);
+        assert_eq!(p.ripple[1], [[0.0; 3]; 4]);
+        assert_eq!(p.ripple_lead, 0.008);
+        rows[0] = json!([line, line, line, line, line]);
+        let e = params_from_json(&json!({"ripple": rows})).unwrap_err();
+        assert!(e.contains("at most 4"), "{e}");
     }
 }

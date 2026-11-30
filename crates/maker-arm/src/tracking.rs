@@ -64,7 +64,21 @@ pub struct TrackingParams {
     /// False drops the inertial, Coriolis, friction, residual and velocity feed-forward and
     /// keeps the gravity term only: the bench's rung B1, for a real-arm A/B of the sway.
     pub motion_ff: bool,
+    /// Torque ripple compensation. A motor's torque ripple is fixed in the joint angle: a
+    /// few lines, each a whole number of cycles per rotor turn (the pole pairs, the slots)
+    /// times the gear ratio. `ripple[j]` holds up to `RIPPLE_LINES` lines of joint j, each
+    /// [cycles per joint turn, sin, cos] with the torque in N m. A line with 0 cycles is off.
+    /// The command gets the sum at the measured angle, and the observer's model gets the same
+    /// torque, so `r` does not carry the ripple.
+    pub ripple: [[[f64; 3]; RIPPLE_LINES]; ARM_DOF],
+    /// The angle is taken this far ahead along the measured velocity (s): the loop's delay.
+    pub ripple_lead: f64,
 }
+
+/// The lines one joint's ripple can have.
+pub const RIPPLE_LINES: usize = 4;
+/// The largest ripple compensation a joint can get (N m): the sum of its line amplitudes.
+pub const RIPPLE_MAX: f64 = 0.5;
 
 impl Default for TrackingParams {
     fn default() -> Self {
@@ -84,6 +98,8 @@ impl Default for TrackingParams {
             dob: false,
             dob_f: 5.0, // INITIAL: session 6 picks it from the bench sweep
             motion_ff: true,
+            ripple: [[[0.0; 3]; RIPPLE_LINES]; ARM_DOF],
+            ripple_lead: 0.0,
         }
     }
 }
@@ -125,6 +141,11 @@ fn positive(name: &'static str, v: f64) -> Result<(), TrackingError> {
 }
 
 impl TrackingParams {
+    /// Joint j has a ripple line.
+    fn ripple_on(&self, j: usize) -> bool {
+        self.ripple[j].iter().any(|l| l[0] > 0.0)
+    }
+
     pub fn validate(&self) -> Result<(), TrackingError> {
         positive("f_r", self.f_r)?;
         positive("k_o", self.k_o)?;
@@ -146,6 +167,34 @@ impl TrackingParams {
             }
         }
         positive("dob_f", self.dob_f)?;
+        for (j, lines) in self.ripple.iter().enumerate() {
+            if let Some(l) = lines.iter().find(|l| !(l[0].is_finite() && l[0] >= 0.0)) {
+                return Err(TrackingError::Param {
+                    name: "ripple",
+                    detail: format!(
+                        "joint {}: {} cycles per turn is not zero or a positive finite number",
+                        j + 1,
+                        l[0]
+                    ),
+                });
+            }
+            let sum = lines.iter().map(|l| l[1].hypot(l[2])).sum::<f64>();
+            if sum.is_nan() || sum > RIPPLE_MAX {
+                return Err(TrackingError::Param {
+                    name: "ripple",
+                    detail: format!(
+                        "joint {}: the line amplitudes sum to {sum} N m, over {RIPPLE_MAX}",
+                        j + 1
+                    ),
+                });
+            }
+        }
+        if !(self.ripple_lead.is_finite() && (0.0..=0.05).contains(&self.ripple_lead)) {
+            return Err(TrackingError::Param {
+                name: "ripple_lead",
+                detail: format!("{} is not within 0 to 0.05 s", self.ripple_lead),
+            });
+        }
         if self.dob {
             if !self.contact {
                 return Err(TrackingError::Param {
@@ -276,6 +325,8 @@ pub struct Telemetry {
     /// The learned residual torque in the observer's model and the feed-forward (N m), zero
     /// without a residual and on a skip.
     pub tau_res: Joints,
+    /// The torque ripple compensation in the command (N m), zero when off.
+    pub tau_rip: Joints,
     /// Ticks whose residual was skipped (zero): the history not yet full, after a start or a
     /// gap, or a non-finite input or output. Cumulative.
     pub residual_skips: u64,
@@ -363,6 +414,8 @@ pub struct TrackingController {
     r: Joints,
     /// `r` through the compensation's low-pass at `dob_f`.
     r_f: Joints,
+    /// This tick's ripple compensation.
+    tau_rip: Joints,
     p_prev: Joints,
     m_prev: JointMatrix,
     gate: f64,
@@ -426,6 +479,7 @@ impl TrackingController {
             offset_rate: zero,
             r: zero,
             r_f: zero,
+            tau_rip: zero,
             p_prev: zero,
             m_prev: [[0.0; ARM_DOF]; ARM_DOF],
             gate: 1.0,
@@ -549,6 +603,10 @@ impl TrackingController {
                 // so not even a -0.0 changes.
                 if self.residual.is_some() {
                     beta -= self.tau_res[j];
+                }
+                // The ripple is model torque too. Off, beta is untouched.
+                if self.params.ripple_on(j) {
+                    beta -= self.tau_rip[j];
                 }
                 let ext = (p[j] - self.p_prev[j]) / h - tau_m[j] - beta;
                 self.r[j] = decay * self.r[j] + (1.0 - decay) * ext;
@@ -740,6 +798,14 @@ impl Controller for TrackingController {
         }
 
         self.residual_step(&q, &dq, &temps, h, gap);
+        for j in 0..ARM_DOF {
+            let angle = q[j] + self.params.ripple_lead * dq[j];
+            self.tau_rip[j] = self.params.ripple[j]
+                .iter()
+                .filter(|l| l[0] > 0.0)
+                .map(|l| l[1] * (l[0] * angle).sin() + l[2] * (l[0] * angle).cos())
+                .sum();
+        }
         let mut tau_dob = [0.0; ARM_DOF];
         if self.params.contact {
             self.observe(&q, &dq, &tau_m, h, gap);
@@ -784,11 +850,13 @@ impl Controller for TrackingController {
                 vel: ff * dq_r[j],
                 kp: self.kp[j],
                 kd: self.kd[j],
-                // With dob off the command is tau_ff itself, so not even a -0.0 changes.
-                tau: if self.params.dob {
-                    tau_ff[j] + tau_dob[j]
-                } else {
-                    tau_ff[j]
+                // With dob and the ripple off the command is tau_ff itself, so not even a
+                // -0.0 changes.
+                tau: match (self.params.dob, self.params.ripple_on(j)) {
+                    (false, false) => tau_ff[j],
+                    (true, false) => tau_ff[j] + tau_dob[j],
+                    (false, true) => tau_ff[j] + self.tau_rip[j],
+                    (true, true) => tau_ff[j] + tau_dob[j] + self.tau_rip[j],
                 },
             });
         }
@@ -807,6 +875,7 @@ impl Controller for TrackingController {
         self.telemetry.tau_ff = tau_ff;
         self.telemetry.tau_dob = tau_dob;
         self.telemetry.tau_res = self.tau_res;
+        self.telemetry.tau_rip = self.tau_rip;
         self.telemetry.tick_t = t;
         if let Ok(mut out) = self.shared.telemetry.try_lock() {
             *out = Some(self.telemetry);
@@ -2088,5 +2157,82 @@ mod tests {
             None
         )
         .is_err());
+    }
+
+    fn ripple_on_joint_one(coef: [f64; 4]) -> TrackingParams {
+        let mut p = contact(f64::INFINITY);
+        p.ripple[0][0] = [140.0, coef[0], coef[1]];
+        p.ripple[0][1] = [280.0, coef[2], coef[3]];
+        p
+    }
+
+    #[test]
+    fn the_ripple_adds_its_harmonics_at_the_measured_angle() {
+        // 140 q = pi / 2: sin 1 is 1, cos 1 is 0, sin 2 is 0, cos 2 is -1.
+        let mut q = [0.0; 6];
+        q[0] = PI / 280.0;
+        let tau_of = |p: TrackingParams| {
+            let mut c = ctrl(p);
+            let out = c.update(&st(0.0, q, [0.0; 6], [0.0; 6]), H);
+            (out[0].tau, out[1].tau, c.telemetry.tau_rip)
+        };
+        let (base0, base1, off) = tau_of(contact(f64::INFINITY));
+        assert_eq!(off, [0.0; 6]);
+        let (tau0, tau1, rip) = tau_of(ripple_on_joint_one([0.1, 0.15, 0.15, 0.02]));
+        assert!((tau0 - base0 - 0.08).abs() < 1e-12, "{tau0} vs {base0}");
+        assert_eq!(tau1, base1); // a joint with no line keeps its command, bit for bit
+        assert!((rip[0] - 0.08).abs() < 1e-12 && rip[1] == 0.0);
+    }
+
+    #[test]
+    fn the_ripple_lead_takes_the_angle_along_the_velocity() {
+        // q = 0 and a lead of 5 ms at dq = pi / 1.4 rad/s: 140 (q + lead dq) = pi / 2.
+        let mut p = ripple_on_joint_one([0.1, 0.0, 0.0, 0.0]);
+        p.ripple_lead = 0.005;
+        let mut dq = [0.0; 6];
+        dq[0] = PI / 1.4;
+        let mut c = ctrl(p);
+        c.update(&st(0.0, [0.0; 6], dq, [0.0; 6]), H);
+        assert!((c.telemetry.tau_rip[0] - 0.1).abs() < 1e-12);
+    }
+
+    #[test]
+    fn the_observer_does_not_see_a_ripple_the_model_carries() {
+        // A static arm whose motor applies the ripple compensation against a real ripple of
+        // the same size: tau_m = +0.08, the net is zero. Without the ripple in the model the
+        // observer reads -0.08; with it, zero.
+        let mut q = [0.0; 6];
+        q[0] = PI / 280.0;
+        let mut tau = [0.0; 6];
+        tau[0] = 0.08;
+        let r_of = |p: TrackingParams| {
+            let mut c = ctrl(p);
+            for k in 0..200 {
+                c.update(&st(k as f64 * H, q, [0.0; 6], tau), H);
+            }
+            c.r[0]
+        };
+        assert!((r_of(contact(f64::INFINITY)) + 0.08).abs() < 1e-3);
+        assert!(r_of(ripple_on_joint_one([0.1, 0.15, 0.15, 0.02])).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_ripple_over_the_cap_or_a_bad_period_is_refused() {
+        assert!(ripple_on_joint_one([0.2, 0.2, 0.05, 0.05])
+            .validate()
+            .is_ok());
+        let e = ripple_on_joint_one([0.4, 0.3, 0.05, 0.0])
+            .validate()
+            .unwrap_err();
+        assert!(e.to_string().contains("ripple"), "{e}");
+        assert!(ripple_on_joint_one([f64::NAN, 0.0, 0.0, 0.0])
+            .validate()
+            .is_err());
+        let mut p = ripple_on_joint_one([0.1, 0.0, 0.0, 0.0]);
+        p.ripple[3][0][0] = -1.0;
+        assert!(p.validate().is_err());
+        p.ripple[3][0][0] = 0.0;
+        p.ripple_lead = 0.2;
+        assert!(p.validate().is_err());
     }
 }

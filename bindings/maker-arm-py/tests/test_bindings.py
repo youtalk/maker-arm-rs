@@ -456,8 +456,8 @@ def test_tracking_holds_the_start_pose_with_gravity_feed_forward():
     assert out[6][0] == -1.0 and out[6][4] == 0.0
     tel = tr.telemetry()
     assert set(tel) == {
-        "r", "gate", "offset", "q_r", "tau_ff", "tau_dob", "tau_res", "residual_skips",
-        "late_ticks", "gaps", "max_interval", "tick_t",
+        "r", "gate", "offset", "q_r", "tau_ff", "tau_dob", "tau_res", "tau_rip",
+        "residual_skips", "late_ticks", "gaps", "max_interval", "tick_t",
     }
     assert tel["tau_res"] == [0.0] * 6 and tel["residual_skips"] == 0
     assert tel["tick_t"] == 0.0
@@ -746,7 +746,7 @@ def test_tracking_drain_gives_one_row_per_tick_and_counts_the_drops():
     a.stop()
     assert d["dropped"] == 0 and len(d["tick_t"]) >= len(loop["t"]) > 20
     assert d["tick_t"][: len(loop["t"])] == loop["t"]
-    for col in ("r", "offset", "q_r", "tau_ff", "tau_dob", "tau_res"):
+    for col in ("r", "offset", "q_r", "tau_ff", "tau_dob", "tau_res", "tau_rip"):
         assert len(d[col]) == len(d["tick_t"]) and len(d[col][0]) == 6
     assert len(d["gate"]) == len(d["tick_t"])
     # A tick can land between the first drain and stop(). Flush it, then the loop is

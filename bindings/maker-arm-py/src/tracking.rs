@@ -36,6 +36,20 @@ fn params_from_dict(d: &Bound<'_, PyDict>) -> PyResult<TrackingParams> {
             "dob" => p.dob = value.extract()?,
             "dob_f" => p.dob_f = value.extract()?,
             "motion_ff" => p.motion_ff = value.extract()?,
+            "ripple" => {
+                // Six joints, each a list of up to RIPPLE_LINES [cycles per turn, sin, cos].
+                let rows: Vec<Vec<[f64; 3]>> = value.extract()?;
+                if rows.len() != p.ripple.len() || rows.iter().any(|r| r.len() > p.ripple[0].len())
+                {
+                    return Err(PyValueError::new_err(
+                        "ripple: expected 6 lists of at most 4 [cycles, sin, cos] lines",
+                    ));
+                }
+                for (out, row) in p.ripple.iter_mut().zip(&rows) {
+                    out[..row.len()].copy_from_slice(row);
+                }
+            }
+            "ripple_lead" => p.ripple_lead = value.extract()?,
             other => {
                 return Err(PyValueError::new_err(format!(
                     "unknown tracking parameter {other}"
@@ -326,8 +340,8 @@ impl Tracking {
     }
 
     /// The telemetry of every tick since the last drain as columns, oldest first: `tick_t`,
-    /// `gate`, the cumulative `residual_skips`, and `r`, `offset`, `q_r`, `tau_ff`, `tau_dob` and
-    /// `tau_res` as one six-wide list per tick.
+    /// `gate`, the cumulative `residual_skips`, and `r`, `offset`, `q_r`, `tau_ff`, `tau_dob`,
+    /// `tau_res` and `tau_rip` as one six-wide list per tick.
     /// `dropped` counts the ticks lost since the last drain because the ring held only 4000, or
     /// because a controller was dropped with rows still queued. Join with `Arm.drain` on
     /// `tick_t` and `t`, not on the index: a tick that faulted the arm has a row in one and not
@@ -350,6 +364,10 @@ impl Tracking {
             rows.iter().map(|t| t.tau_res).collect::<Vec<_>>(),
         )?;
         d.set_item(
+            "tau_rip",
+            rows.iter().map(|t| t.tau_rip).collect::<Vec<_>>(),
+        )?;
+        d.set_item(
             "residual_skips",
             rows.iter().map(|t| t.residual_skips).collect::<Vec<_>>(),
         )?;
@@ -369,6 +387,7 @@ impl Tracking {
         d.set_item("tau_ff", t.tau_ff)?;
         d.set_item("tau_dob", t.tau_dob)?;
         d.set_item("tau_res", t.tau_res)?;
+        d.set_item("tau_rip", t.tau_rip)?;
         d.set_item("residual_skips", t.residual_skips)?;
         d.set_item("late_ticks", t.late_ticks)?;
         d.set_item("gaps", t.gaps)?;
