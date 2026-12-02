@@ -73,6 +73,14 @@ pub struct TrackingParams {
     pub ripple: [[[f64; 3]; RIPPLE_LINES]; ARM_DOF],
     /// The angle is taken this far ahead along the measured velocity (s): the loop's delay.
     pub ripple_lead: f64,
+    /// The lines fade out while the joint's reference stands still. Without its ripple a
+    /// joint stops where its static friction holds it against the position spring, short of
+    /// the reference; the ripple is what shakes it loose at the end of a move. The weight of
+    /// a joint's lines follows `min(1, |reference speed| / ripple_rest_v)` (rad/s) through a
+    /// first-order lag of `ripple_rest_s` (s), from 0 at the start. 0 keeps the lines on at
+    /// rest.
+    pub ripple_rest_v: f64,
+    pub ripple_rest_s: f64,
 }
 
 /// The lines one joint's ripple can have.
@@ -100,6 +108,8 @@ impl Default for TrackingParams {
             motion_ff: true,
             ripple: [[[0.0; 3]; RIPPLE_LINES]; ARM_DOF],
             ripple_lead: 0.0,
+            ripple_rest_v: 0.0,
+            ripple_rest_s: 0.2, // INITIAL
         }
     }
 }
@@ -195,6 +205,16 @@ impl TrackingParams {
                 detail: format!("{} is not within 0 to 0.05 s", self.ripple_lead),
             });
         }
+        if !(self.ripple_rest_v.is_finite() && self.ripple_rest_v >= 0.0) {
+            return Err(TrackingError::Param {
+                name: "ripple_rest_v",
+                detail: format!(
+                    "{} is not zero or a positive finite number",
+                    self.ripple_rest_v
+                ),
+            });
+        }
+        positive("ripple_rest_s", self.ripple_rest_s)?;
         if self.dob {
             if !self.contact {
                 return Err(TrackingError::Param {
@@ -416,6 +436,8 @@ pub struct TrackingController {
     r_f: Joints,
     /// This tick's ripple compensation.
     tau_rip: Joints,
+    /// The weight of each joint's lines: 1 unless `ripple_rest_v` fades them at rest.
+    rip_w: Joints,
     p_prev: Joints,
     m_prev: JointMatrix,
     gate: f64,
@@ -480,6 +502,7 @@ impl TrackingController {
             r: zero,
             r_f: zero,
             tau_rip: zero,
+            rip_w: [1.0; ARM_DOF],
             p_prev: zero,
             m_prev: [[0.0; ARM_DOF]; ARM_DOF],
             gate: 1.0,
@@ -552,6 +575,10 @@ impl TrackingController {
         self.res_refill = false;
         if let Some(res) = &mut self.residual {
             res.reset();
+        }
+        // The reference starts at rest.
+        if self.params.ripple_rest_v > 0.0 {
+            self.rip_w = [0.0; ARM_DOF];
         }
         self.m_prev = self.dynamics.mass_matrix(q);
         self.p_prev = mat6_vec(&self.m_prev, dq);
@@ -798,13 +825,21 @@ impl Controller for TrackingController {
         }
 
         self.residual_step(&q, &dq, &temps, h, gap);
+        let rest_v = self.params.ripple_rest_v;
         for j in 0..ARM_DOF {
+            if rest_v > 0.0 && h > 0.0 {
+                let moving = (self.dq_d[j].abs() / rest_v).min(1.0);
+                let a = 1.0 - (-h / self.params.ripple_rest_s).exp();
+                self.rip_w[j] += a * (moving - self.rip_w[j]);
+            }
             let angle = q[j] + self.params.ripple_lead * dq[j];
-            self.tau_rip[j] = self.params.ripple[j]
-                .iter()
-                .filter(|l| l[0] > 0.0)
-                .map(|l| l[1] * (l[0] * angle).sin() + l[2] * (l[0] * angle).cos())
-                .sum();
+            // Without the fade the weight is 1, and the product is the sum, bit for bit.
+            self.tau_rip[j] = self.rip_w[j]
+                * self.params.ripple[j]
+                    .iter()
+                    .filter(|l| l[0] > 0.0)
+                    .map(|l| l[1] * (l[0] * angle).sin() + l[2] * (l[0] * angle).cos())
+                    .sum::<f64>();
         }
         let mut tau_dob = [0.0; ARM_DOF];
         if self.params.contact {
@@ -2234,5 +2269,60 @@ mod tests {
         p.ripple[3][0][0] = 0.0;
         p.ripple_lead = 0.2;
         assert!(p.validate().is_err());
+    }
+
+    #[test]
+    fn the_ripple_fades_while_the_reference_stands_still() {
+        // The measured angle stays where the line is 0.1 N m; only the reference moves.
+        let mut q = [0.0; 6];
+        q[0] = PI / 280.0;
+        let mut p = ripple_on_joint_one([0.1, 0.0, 0.0, 0.0]);
+        p.ripple[1][0] = [108.5, 0.0, 0.2]; // joint 2 never moves its reference
+        p.ripple_rest_v = 0.01;
+        p.ripple_rest_s = 0.2;
+        let mut c = ctrl(p);
+        let mut tick = 0;
+        let mut run = |c: &mut TrackingController, seconds: f64| {
+            let mut out = Vec::new();
+            for _ in 0..(seconds / H).round() as usize {
+                out = c.update(&st(tick as f64 * H, q, [0.0; 6], [0.0; 6]), H);
+                tick += 1;
+            }
+            (out[0].tau, c.telemetry.tau_rip)
+        };
+        // At rest from the start: no line torque at all.
+        let (tau_rest, rip) = run(&mut c, 0.5);
+        assert_eq!(rip, [0.0; 6]);
+        // The reference of joint 1 moves at 0.05 rad/s for 2 s: its lines come back within
+        // five lags, and the command carries them. Joint 2 stays faded.
+        c.shared()
+            .push(Push::new(0.5, 0.01, ramp(0.05, q[0], 0.01, 200)).unwrap());
+        let (tau_move, rip) = run(&mut c, 1.5);
+        assert!(rip[0] > 0.099 && rip[0] <= 0.1, "moving: {}", rip[0]);
+        assert_eq!(rip[1], 0.0);
+        assert!((tau_move - tau_rest - rip[0]).abs() < 0.02, "{tau_move}");
+        // One lag after the reference stops, the weight is near 1 / e. Then it is gone.
+        run(&mut c, 0.5);
+        let (_, rip) = run(&mut c, 0.3);
+        assert!(rip[0] > 0.02 && rip[0] < 0.06, "one lag after: {}", rip[0]);
+        let (_, rip) = run(&mut c, 2.0);
+        assert!(rip[0] < 1e-3, "at rest again: {}", rip[0]);
+    }
+
+    #[test]
+    fn a_bad_ripple_rest_value_is_refused() {
+        let check = |v: f64, s: f64| {
+            let mut p = ripple_on_joint_one([0.1, 0.0, 0.0, 0.0]);
+            p.ripple_rest_v = v;
+            p.ripple_rest_s = s;
+            p.validate()
+        };
+        assert!(check(0.0, 0.2).is_ok()); // 0 keeps the lines on at rest
+        assert!(check(0.01, 0.2).is_ok());
+        assert!(check(-0.01, 0.2).is_err());
+        assert!(check(f64::NAN, 0.2).is_err());
+        assert!(check(f64::INFINITY, 0.2).is_err());
+        assert!(check(0.01, 0.0).is_err());
+        assert!(check(0.01, f64::NAN).is_err());
     }
 }

@@ -50,6 +50,8 @@ fn params_from_dict(d: &Bound<'_, PyDict>) -> PyResult<TrackingParams> {
                 }
             }
             "ripple_lead" => p.ripple_lead = value.extract()?,
+            "ripple_rest_v" => p.ripple_rest_v = value.extract()?,
+            "ripple_rest_s" => p.ripple_rest_s = value.extract()?,
             other => {
                 return Err(PyValueError::new_err(format!(
                     "unknown tracking parameter {other}"
