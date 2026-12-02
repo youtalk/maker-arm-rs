@@ -81,6 +81,13 @@ pub struct TrackingParams {
     /// rest.
     pub ripple_rest_v: f64,
     pub ripple_rest_s: f64,
+    /// The observer compensation fades out while the joint's reference stands still. At rest
+    /// it is an integrator against static friction: it pushes until the joint breaks loose,
+    /// the joint passes its reference, and the cycle starts again. The weight of a joint's
+    /// compensation follows `min(1, |reference speed| / dob_rest_v)` (rad/s) through a
+    /// first-order lag of `dob_rest_s` (s), from 0 at the start. 0 keeps it on at rest.
+    pub dob_rest_v: f64,
+    pub dob_rest_s: f64,
 }
 
 /// The lines one joint's ripple can have.
@@ -110,6 +117,8 @@ impl Default for TrackingParams {
             ripple_lead: 0.0,
             ripple_rest_v: 0.0,
             ripple_rest_s: 0.2, // INITIAL
+            dob_rest_v: 0.0,
+            dob_rest_s: 0.2, // INITIAL
         }
     }
 }
@@ -215,6 +224,16 @@ impl TrackingParams {
             });
         }
         positive("ripple_rest_s", self.ripple_rest_s)?;
+        if !(self.dob_rest_v.is_finite() && self.dob_rest_v >= 0.0) {
+            return Err(TrackingError::Param {
+                name: "dob_rest_v",
+                detail: format!(
+                    "{} is not zero or a positive finite number",
+                    self.dob_rest_v
+                ),
+            });
+        }
+        positive("dob_rest_s", self.dob_rest_s)?;
         if self.dob {
             if !self.contact {
                 return Err(TrackingError::Param {
@@ -438,6 +457,8 @@ pub struct TrackingController {
     tau_rip: Joints,
     /// The weight of each joint's lines: 1 unless `ripple_rest_v` fades them at rest.
     rip_w: Joints,
+    /// The weight of each joint's observer compensation: 1 unless `dob_rest_v` fades it.
+    dob_w: Joints,
     p_prev: Joints,
     m_prev: JointMatrix,
     gate: f64,
@@ -503,6 +524,7 @@ impl TrackingController {
             r_f: zero,
             tau_rip: zero,
             rip_w: [1.0; ARM_DOF],
+            dob_w: [1.0; ARM_DOF],
             p_prev: zero,
             m_prev: [[0.0; ARM_DOF]; ARM_DOF],
             gate: 1.0,
@@ -579,6 +601,9 @@ impl TrackingController {
         // The reference starts at rest.
         if self.params.ripple_rest_v > 0.0 {
             self.rip_w = [0.0; ARM_DOF];
+        }
+        if self.params.dob_rest_v > 0.0 {
+            self.dob_w = [0.0; ARM_DOF];
         }
         self.m_prev = self.dynamics.mass_matrix(q);
         self.p_prev = mat6_vec(&self.m_prev, dq);
@@ -738,6 +763,12 @@ impl TrackingController {
     }
 }
 
+/// One tick of a rest weight: it follows `min(1, |speed| / v)` through a first-order lag of
+/// `lag` seconds, exact over the tick for a speed held over it.
+fn rest_weight(w: f64, speed: f64, v: f64, lag: f64, h: f64) -> f64 {
+    w + (1.0 - (-h / lag).exp()) * ((speed.abs() / v).min(1.0) - w)
+}
+
 impl Drop for TrackingController {
     /// Rows still queued (their `try_lock` failed) are counted as lost, so the next drain
     /// reports them. No blocking lock: the loop drops the controller on a `hold_now` swap.
@@ -828,9 +859,8 @@ impl Controller for TrackingController {
         let rest_v = self.params.ripple_rest_v;
         for j in 0..ARM_DOF {
             if rest_v > 0.0 && h > 0.0 {
-                let moving = (self.dq_d[j].abs() / rest_v).min(1.0);
-                let a = 1.0 - (-h / self.params.ripple_rest_s).exp();
-                self.rip_w[j] += a * (moving - self.rip_w[j]);
+                let lag = self.params.ripple_rest_s;
+                self.rip_w[j] = rest_weight(self.rip_w[j], self.dq_d[j], rest_v, lag, h);
             }
             let angle = q[j] + self.params.ripple_lead * dq[j];
             // Without the fade the weight is 1, and the product is the sum, bit for bit.
@@ -846,6 +876,17 @@ impl Controller for TrackingController {
             self.observe(&q, &dq, &tau_m, h, gap);
             if self.params.dob {
                 tau_dob = self.compensate(h, gap);
+                let rest_v = self.params.dob_rest_v;
+                if rest_v > 0.0 {
+                    let lag = self.params.dob_rest_s;
+                    for (j, tau) in tau_dob.iter_mut().enumerate() {
+                        if h > 0.0 {
+                            self.dob_w[j] =
+                                rest_weight(self.dob_w[j], self.dq_d[j], rest_v, lag, h);
+                        }
+                        *tau *= self.dob_w[j];
+                    }
+                }
             }
             self.yield_and_gate(h, gap);
         }
@@ -2310,6 +2351,45 @@ mod tests {
     }
 
     #[test]
+    fn the_observer_compensation_fades_while_the_reference_stands_still() {
+        // A static arm whose motors report -0.2 N m on joints 1 and 2: the observer reads
+        // +0.2 there, and the compensation is -0.2 where its weight is 1.
+        let mut tau = [0.0; 6];
+        (tau[0], tau[1]) = (-0.2, -0.2);
+        let mut p = contact(0.5);
+        p.dob = true;
+        p.dob_rest_v = 0.01;
+        p.dob_rest_s = 0.2;
+        let mut c = ctrl(p);
+        let mut tick = 0;
+        let mut run = |c: &mut TrackingController, seconds: f64| {
+            for _ in 0..(seconds / H).round() as usize {
+                c.update(&st(tick as f64 * H, [0.0; 6], [0.0; 6], tau), H);
+                tick += 1;
+            }
+            c.telemetry.tau_dob
+        };
+        // At rest from the start: the observer sees the torque, the command does not get it.
+        assert_eq!(run(&mut c, 1.0), [0.0; 6]);
+        assert!((c.r[0] - 0.2).abs() < 1e-3, "r {}", c.r[0]);
+        // The reference of joint 1 moves at 0.05 rad/s for 2 s. Joint 2 stays faded.
+        c.shared()
+            .push(Push::new(1.0, 0.01, ramp(0.05, 0.0, 0.01, 200)).unwrap());
+        let dob = run(&mut c, 1.5);
+        assert!((dob[0] + 0.2).abs() < 0.005, "moving: {}", dob[0]);
+        assert_eq!(dob[1], 0.0);
+        // One lag after the reference stops, the weight is near 1 / e. Then it is gone.
+        run(&mut c, 0.5);
+        let dob = run(&mut c, 0.3);
+        assert!(
+            dob[0] < -0.04 && dob[0] > -0.12,
+            "one lag after: {}",
+            dob[0]
+        );
+        assert!(run(&mut c, 2.0)[0].abs() < 2e-3);
+    }
+
+    #[test]
     fn a_bad_ripple_rest_value_is_refused() {
         let check = |v: f64, s: f64| {
             let mut p = ripple_on_joint_one([0.1, 0.0, 0.0, 0.0]);
@@ -2324,5 +2404,17 @@ mod tests {
         assert!(check(f64::INFINITY, 0.2).is_err());
         assert!(check(0.01, 0.0).is_err());
         assert!(check(0.01, f64::NAN).is_err());
+        // The same rules hold for the observer compensation's pair.
+        let dob = |v: f64, s: f64| {
+            let p = TrackingParams {
+                dob_rest_v: v,
+                dob_rest_s: s,
+                ..contact(0.5)
+            };
+            p.validate()
+        };
+        assert!(dob(0.0, 0.2).is_ok() && dob(0.03, 0.1).is_ok());
+        assert!(dob(-0.01, 0.2).is_err() && dob(f64::NAN, 0.2).is_err());
+        assert!(dob(0.01, 0.0).is_err());
     }
 }

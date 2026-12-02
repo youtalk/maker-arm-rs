@@ -572,6 +572,8 @@ pub fn params_from_json(v: &Value) -> Result<TrackingParams, String> {
             "ripple_lead" => p.ripple_lead = num(x, k)?,
             "ripple_rest_v" => p.ripple_rest_v = num(x, k)?,
             "ripple_rest_s" => p.ripple_rest_s = num(x, k)?,
+            "dob_rest_v" => p.dob_rest_v = num(x, k)?,
+            "dob_rest_s" => p.dob_rest_s = num(x, k)?,
             "ripple" => {
                 // Six joints, each a list of up to RIPPLE_LINES [cycles per turn, sin, cos].
                 let rows = x.as_array().filter(|a| a.len() == p.ripple.len());
@@ -931,10 +933,12 @@ mod tests {
         let mut rows = vec![json!([]); 6];
         rows[0] = json!([line, [240.0, 0.02, 0.0]]);
         let p = params_from_json(&json!({
-            "ripple": rows, "ripple_lead": 0.008, "ripple_rest_v": 0.01, "ripple_rest_s": 0.3
+            "ripple": rows, "ripple_lead": 0.008, "ripple_rest_v": 0.01, "ripple_rest_s": 0.3,
+            "dob_rest_v": 0.02, "dob_rest_s": 0.4
         }))
         .unwrap();
         assert_eq!((p.ripple_rest_v, p.ripple_rest_s), (0.01, 0.3));
+        assert_eq!((p.dob_rest_v, p.dob_rest_s), (0.02, 0.4));
         assert_eq!(p.ripple[0][0], [140.0, 0.1, -0.05]);
         assert_eq!(p.ripple[0][1], [240.0, 0.02, 0.0]);
         assert_eq!(p.ripple[0][2], [0.0; 3]);
