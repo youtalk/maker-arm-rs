@@ -5,6 +5,7 @@ use clap::{error::ErrorKind, CommandFactory, Parser, Subcommand};
 use maker_arm::{ArmConfig, HoldController, Session, SimArm};
 use maker_arm_cli::export::{self, ExportOptions};
 use maker_arm_cli::files::ServeOptions;
+use maker_arm_cli::ident::{self, IdentOptions};
 use maker_arm_transport::{BusLock, CanBackend};
 
 mod serve;
@@ -79,6 +80,43 @@ enum Command {
         /// The output directory (with --sim)
         #[arg(long = "out_dir")]
         out_dir: Option<PathBuf>,
+    },
+    /// Fit the arm's model to runs and judge it on held-out runs (the lab's real_ident.py)
+    Ident {
+        /// The URDF: the chain and the nominal bodies
+        #[arg(long)]
+        urdf: PathBuf,
+        /// Telemetry files of the runs to fit
+        #[arg(long, num_args = 1.., required = true)]
+        logs: Vec<PathBuf>,
+        /// Telemetry files of the held-out runs
+        #[arg(long, num_args = 1.., required = true)]
+        heldout: Vec<PathBuf>,
+        /// How the motor runs its PD law through a held command: none, 0 (continuous) or the
+        /// count of integration steps
+        #[arg(long, value_name = "none|N")]
+        hold_steps: String,
+        /// The ridge weight
+        #[arg(long, default_value_t = 1e-3)]
+        lam: f64,
+        /// The identification file to create
+        #[arg(long)]
+        out: PathBuf,
+        /// The report to create
+        #[arg(long)]
+        report: PathBuf,
+    },
+    /// Write every tick of runs with the fit's free-motion rule and hold model, as JSON Lines
+    Samples {
+        /// Telemetry files of the runs
+        #[arg(long, num_args = 1.., required = true)]
+        logs: Vec<PathBuf>,
+        /// As for ident
+        #[arg(long, value_name = "none|N")]
+        hold_steps: String,
+        /// The file to create
+        #[arg(long)]
+        out: PathBuf,
     },
     /// Ask a running serve daemon to ramp the torque down over 2 s and disable the motors,
     /// after a typed RELEASE
@@ -260,6 +298,44 @@ fn main() -> Result<(), String> {
         for p in export::run(&o)? {
             println!("{}", p.display());
         }
+        return Ok(());
+    }
+    if let Command::Ident {
+        urdf,
+        logs,
+        heldout,
+        hold_steps,
+        lam,
+        out,
+        report,
+    } = cli.command
+    {
+        if cli.can.is_some() || cli.sim {
+            return Err("ident takes no --can or --sim".into());
+        }
+        let o = IdentOptions {
+            urdf,
+            logs,
+            heldout,
+            hold_steps: ident::parse_hold_steps(&hold_steps)?,
+            lam,
+            out,
+            report,
+        };
+        println!("{}", ident::run(&o)?);
+        return Ok(());
+    }
+    if let Command::Samples {
+        logs,
+        hold_steps,
+        out,
+    } = cli.command
+    {
+        if cli.can.is_some() || cli.sim {
+            return Err("samples takes no --can or --sim".into());
+        }
+        ident::samples(&logs, ident::parse_hold_steps(&hold_steps)?, &out)?;
+        println!("{}", out.display());
         return Ok(());
     }
     match &cli.command {
@@ -520,6 +596,8 @@ fn main() -> Result<(), String> {
         }
         Command::Serve { .. }
         | Command::Export { .. }
+        | Command::Ident { .. }
+        | Command::Samples { .. }
         | Command::Release { .. }
         | Command::Enable { .. }
         | Command::Status { .. }
