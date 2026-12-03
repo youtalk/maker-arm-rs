@@ -142,8 +142,10 @@ fn judge(reference: &[Value], layer: &[Value], aim: &str, others: &[Value], more
         cmd.arg("--session")
             .args(&files[reference.len() + layer.len()..]);
     }
-    cmd.args(["--aim", aim])
-        .args(more)
+    if !aim.is_empty() {
+        cmd.args(["--aim", aim]);
+    }
+    cmd.args(more)
         .arg("--targets")
         .arg(&tg)
         .arg("--out")
@@ -189,6 +191,72 @@ fn a_layer_that_is_better_on_its_aim_and_harms_nothing_is_adopted() {
         json!(["reference", "layer", "reference", "layer", "reference"])
     );
     close(num(&body["session"]["largest_pause_s"]), 700.0);
+}
+
+#[test]
+fn the_short_form_reads_three_sets_and_no_aim() {
+    let sets = |slots: &[f64], s: &Set| slots.iter().map(|&k| a_set(k, s)).collect::<Vec<_>>();
+    let same = Set::default();
+    let r = judge(
+        &sets(&[0.0, 2.0], &same),
+        &sets(&[1.0], &same),
+        "",
+        &[],
+        &["--short"],
+    );
+    let body = r.body.as_ref().unwrap();
+    assert!(r.ok() && body["adopted"] == true && body["form"] == "short");
+    assert!(body["aim"].is_null());
+    assert_eq!(
+        body["session"]["order"],
+        json!(["reference", "layer", "reference"])
+    );
+    let checks = body["checks"].as_array().unwrap();
+    assert!(checks.iter().all(|c| c["check"] != "aim"));
+    // The tolerance has the same floor: 10 % of the stop sway of the reference.
+    close(num(&body["metrics"]["stop_sway"]["tolerance"]), 0.10 * 0.4);
+
+    // One set with a stop sway 20 % over the reference is worse.
+    let worse = Set {
+        stop: 0.48,
+        ..Set::default()
+    };
+    let r = judge(
+        &sets(&[0.0, 2.0], &same),
+        &sets(&[1.0], &worse),
+        "",
+        &[],
+        &["--short"],
+    );
+    assert_eq!(r.failed(), ["guard:stop_sway"]);
+
+    // The order, the counts and the aim are checked.
+    let r = judge(
+        &sets(&[0.0, 1.0], &same),
+        &sets(&[2.0], &same),
+        "",
+        &[],
+        &["--short"],
+    );
+    assert!(!r.ok() && r.stderr().contains("order"));
+    assert!(!judge(&reference(&same), &layer(&same), "", &[], &["--short"]).ok());
+    assert!(!judge(&reference(&same), &layer(&same), "", &[], &[]).ok());
+    let r = judge(
+        &sets(&[0.0, 2.0], &same),
+        &sets(&[1.0], &same),
+        "slow_tracking",
+        &[],
+        &["--short"],
+    );
+    assert!(!r.ok());
+    assert!(!judge(
+        &sets(&[0.0, 2.0], &same),
+        &sets(&[1.0], &same),
+        "slow_tracking",
+        &[],
+        &[]
+    )
+    .ok());
 }
 
 #[test]

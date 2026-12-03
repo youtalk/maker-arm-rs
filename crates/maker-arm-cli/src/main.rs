@@ -250,15 +250,20 @@ enum Command {
     /// Judge one correction layer by the pre-registered A/B rule, from the motion reads of five
     /// sets, and write the verdict
     Judge {
-        /// Motion reads of the three sets of the reference arm
-        #[arg(long, required = true, num_args = 3)]
+        /// Motion reads of the three sets of the reference arm (two with --short)
+        #[arg(long, required = true, num_args = 2..=3)]
         reference: Vec<PathBuf>,
-        /// Motion reads of the two sets of the arm with the layer
-        #[arg(long, required = true, num_args = 2)]
+        /// Motion reads of the two sets of the arm with the layer (one with --short)
+        #[arg(long, required = true, num_args = 1..=2)]
         layer: Vec<PathBuf>,
         /// The metric the layer aims at
-        #[arg(long, value_parser = ["slow_pulse", "slow_tracking", "free_residual_rms"])]
-        aim: String,
+        #[arg(long, required_unless_present = "short", conflicts_with = "short",
+            value_parser = ["slow_pulse", "slow_tracking", "free_residual_rms"])]
+        aim: Option<String>,
+        /// The check of a change that must leave the arm the same: three sets in the order
+        /// reference, layer, reference, and no aim
+        #[arg(long)]
+        short: bool,
         /// Motion reads of the other sets of the same session
         #[arg(long, num_args = 1..)]
         session: Vec<PathBuf>,
@@ -700,6 +705,7 @@ fn main() -> Result<(), String> {
         reference,
         layer,
         aim,
+        short,
         session,
         no_push,
         targets,
@@ -713,6 +719,7 @@ fn main() -> Result<(), String> {
             reference,
             layer,
             aim,
+            short,
             session,
             no_push,
             targets,
