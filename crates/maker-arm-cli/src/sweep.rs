@@ -51,7 +51,7 @@ pub fn cycles_per_turn<'a>(
 }
 
 /// `numpy.gradient(y, x)`: second order inside, one-sided first order at the two ends.
-fn gradient(y: &[f64], x: &[f64]) -> Vec<f64> {
+pub(crate) fn gradient(y: &[f64], x: &[f64]) -> Vec<f64> {
     let n = y.len();
     let mut out = vec![0.0; n];
     out[0] = (y[1] - y[0]) / (x[1] - x[0]);

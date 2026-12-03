@@ -7,6 +7,7 @@ pub mod friction;
 pub mod ident;
 pub mod judge;
 pub mod motion;
+pub mod plan;
 pub mod ripple;
 pub mod runlog;
 pub mod sweep;
