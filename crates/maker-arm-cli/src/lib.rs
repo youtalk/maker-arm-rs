@@ -3,6 +3,7 @@
 
 pub mod export;
 pub mod files;
+pub mod fixed_set;
 pub mod friction;
 pub mod ident;
 pub mod judge;
