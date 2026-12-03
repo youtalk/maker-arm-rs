@@ -7,6 +7,7 @@ use maker_arm_cli::export::{self, ExportOptions};
 use maker_arm_cli::files::ServeOptions;
 use maker_arm_cli::friction;
 use maker_arm_cli::ident::{self, IdentOptions};
+use maker_arm_cli::motion;
 use maker_arm_cli::ripple::{self, RippleOptions};
 use maker_arm_transport::{BusLock, CanBackend};
 
@@ -151,6 +152,27 @@ enum Command {
         /// The report file to create
         #[arg(long)]
         report: PathBuf,
+    },
+    /// Read the tracking metrics of recorded runs as one set (the lab's real_motion_read.py,
+    /// motor side): tracking error, sway, jitter, drift, ripple, yield and drag
+    Read {
+        /// The URDF: the chain to the grasp_center frame
+        #[arg(long)]
+        urdf: PathBuf,
+        /// The tip point in the grasp_center frame, meters
+        #[arg(
+            long,
+            value_name = "X,Y,Z",
+            default_value = "0,0,0",
+            allow_hyphen_values = true
+        )]
+        tip_offset: String,
+        /// Telemetry files (NAME.jsonl, with NAME.marks.json beside them) to read
+        #[arg(long, required = true, num_args = 1..)]
+        logs: Vec<PathBuf>,
+        /// The read file to create
+        #[arg(long)]
+        out: PathBuf,
     },
     /// Ask a running serve daemon to ramp the torque down over 2 s and disable the motors,
     /// after a typed RELEASE
@@ -410,6 +432,25 @@ fn main() -> Result<(), String> {
             report,
         };
         println!("{}", ripple::run(&o)?);
+        return Ok(());
+    }
+    if let Command::Read {
+        urdf,
+        tip_offset,
+        logs,
+        out,
+    } = cli.command
+    {
+        if cli.can.is_some() || cli.sim {
+            return Err("read takes neither --can nor --sim".into());
+        }
+        let o = motion::Options {
+            urdf,
+            tip_offset: motion::parse_offset(&tip_offset)?,
+            logs,
+            out,
+        };
+        println!("{}", motion::run(&o)?);
         return Ok(());
     }
     match &cli.command {
@@ -674,6 +715,7 @@ fn main() -> Result<(), String> {
         | Command::Samples { .. }
         | Command::Friction { .. }
         | Command::Ripple { .. }
+        | Command::Read { .. }
         | Command::Release { .. }
         | Command::Enable { .. }
         | Command::Status { .. }
