@@ -3,6 +3,7 @@
 
 pub mod export;
 pub mod files;
+pub mod friction;
 pub mod ident;
 pub mod ripple;
 pub mod runlog;

@@ -40,7 +40,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ticks::{load_free_motion, Samples};
 
-mod ticks;
+pub(crate) mod ticks;
 pub use ticks::samples;
 
 const PARAMS_PER_BODY: usize = 10;

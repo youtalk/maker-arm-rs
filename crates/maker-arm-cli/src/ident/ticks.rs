@@ -15,18 +15,18 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// `free_motion_ticks`: every tick of one run, with the free-motion rule.
-struct Ticks {
+pub(crate) struct Ticks {
     t: Vec<f64>,
     q: Vec<JointRow>,
     dq: Vec<JointRow>,
     /// The motor torque, less `tau_rip` where the tick has a tracking row.
-    tau: Vec<JointRow>,
+    pub(crate) tau: Vec<JointRow>,
     kp: Vec<JointRow>,
     kd: Vec<JointRow>,
     /// The second centred difference of `q_r`.
     ddq: Vec<JointRow>,
     /// A tracking row with gate 1, not clamped, outside every prompt segment.
-    free: Vec<bool>,
+    pub(crate) free: Vec<bool>,
     /// `ddq` spans only regular steps between ticks with a tracking row.
     valid: Vec<bool>,
     /// Per step from tick k to k + 1: within half a period of the median step.
@@ -51,7 +51,7 @@ fn median(x: &[f64]) -> f64 {
 
 /// `free_motion_ticks`. With `prefix`, `free` keeps only the ticks inside a `traj` segment whose
 /// label starts with it.
-fn free_motion_ticks(log: &RunLog, prefix: Option<&str>) -> Ticks {
+pub(crate) fn free_motion_ticks(log: &RunLog, prefix: Option<&str>) -> Ticks {
     let (t, n) = (&log.t, log.t.len());
     let cols = |c: &[MotorRow]| c.iter().map(arm_row).collect::<Vec<_>>();
     let mut tau = cols(&log.tau);

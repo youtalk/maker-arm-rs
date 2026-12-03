@@ -18,7 +18,7 @@ pub const SLOW_PREFIX: &str = "slow_";
 /// A row is at the cruise speed when its reference speed is within this fraction of it.
 const SLOW_CRUISE: f64 = 0.05;
 /// A leg needs this many rows and this many periods of the first line.
-const SLOW_MIN_ROWS: usize = 50;
+pub const SLOW_MIN_ROWS: usize = 50;
 const SLOW_MIN_PERIODS: f64 = 3.0;
 
 /// `RIPPLE_CPR`, per joint, from the motor models in the headers of `logs`. Every log must

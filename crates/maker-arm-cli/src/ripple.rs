@@ -66,8 +66,7 @@ fn sweep_legs(logs: &[RunLog], cpr: &[f64; ARM_DOF]) -> [Vec<Leg>; ARM_DOF] {
 }
 
 /// The port of `ripple._solve`: each leg has its own cubic, the lines are shared. Returns the
-/// coefficients (the 2 L line ones first) and the residual. The least squares is the SVD
-/// solution `numpy.linalg.lstsq` gives, with its default cut of singular values.
+/// coefficients (the 2 L line ones first) and the residual. The least squares is `lstsq`.
 fn solve(legs: &[Leg], lines: &[f64]) -> Result<(DVector<f64>, DVector<f64>), String> {
     let k = 2 * lines.len();
     let rows: usize = legs.iter().map(|(x, _)| x.len()).sum();
@@ -82,12 +81,18 @@ fn solve(legs: &[Leg], lines: &[f64]) -> Result<(DVector<f64>, DVector<f64>), St
         row += x.len();
     }
     let y = DVector::from_iterator(rows, legs.iter().flat_map(|(_, tau)| tau.iter().copied()));
+    let coef = lstsq(&a, &y)?;
+    let resid = &y - &a * &coef;
+    Ok((coef, resid))
+}
+
+/// `numpy.linalg.lstsq(a, y, rcond=None)`: the SVD solution with numpy's default cut of
+/// singular values.
+pub(crate) fn lstsq(a: &DMatrix<f64>, y: &DVector<f64>) -> Result<DVector<f64>, String> {
     let svd = SVD::new(a.clone(), true, true);
     let s_max = svd.singular_values.max();
     let eps = f64::EPSILON * a.nrows().max(a.ncols()) as f64 * s_max;
-    let coef = svd.solve(&y, eps).map_err(str::to_string)?;
-    let resid = &y - &a * &coef;
-    Ok((coef, resid))
+    svd.solve(y, eps).map_err(str::to_string)
 }
 
 fn variance(v: &[f64]) -> f64 {
@@ -225,7 +230,7 @@ pub fn run(o: &RippleOptions) -> Result<Value, String> {
 }
 
 /// Writes `v` as JSON to a file that must not exist.
-fn write_new(path: &Path, v: &Value) -> Result<(), String> {
+pub(crate) fn write_new(path: &Path, v: &Value) -> Result<(), String> {
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
