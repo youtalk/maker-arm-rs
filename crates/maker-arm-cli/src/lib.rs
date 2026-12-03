@@ -3,6 +3,7 @@
 
 pub mod export;
 pub mod files;
+pub mod runlog;
 pub mod wire;
 
 use maker_arm::{ArmConfig, JointConfig, MotorModel};
