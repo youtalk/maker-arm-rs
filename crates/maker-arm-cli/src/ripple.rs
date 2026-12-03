@@ -87,8 +87,11 @@ fn solve(legs: &[Leg], lines: &[f64]) -> Result<(DVector<f64>, DVector<f64>), St
 }
 
 /// `numpy.linalg.lstsq(a, y, rcond=None)`: the SVD solution with numpy's default cut of
-/// singular values.
+/// singular values. A non-finite input is an error: nalgebra's SVD does not end on one.
 pub(crate) fn lstsq(a: &DMatrix<f64>, y: &DVector<f64>) -> Result<DVector<f64>, String> {
+    if !a.iter().chain(y.iter()).all(|v| v.is_finite()) {
+        return Err("a reading in the fitted rows is not a finite number".into());
+    }
     let svd = SVD::new(a.clone(), true, true);
     let s_max = svd.singular_values.max();
     let eps = f64::EPSILON * a.nrows().max(a.ncols()) as f64 * s_max;
@@ -243,6 +246,16 @@ pub(crate) fn write_new(path: &Path, v: &Value) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lstsq_refuses_a_non_finite_input() {
+        let a = DMatrix::from_row_slice(3, 2, &[1.0, 0.0, 0.0, 1.0, 1.0, f64::NAN]);
+        let y = DVector::from_vec(vec![1.0, 2.0, 3.0]);
+        assert!(lstsq(&a, &y).unwrap_err().contains("not a finite number"));
+        let a = DMatrix::from_row_slice(3, 2, &[1.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+        let y = DVector::from_vec(vec![1.0, f64::INFINITY, 3.0]);
+        assert!(lstsq(&a, &y).is_err());
+    }
     use crate::files::params_from_json;
     use crate::runlog::{Segment, ROW};
 
