@@ -23,3 +23,6 @@ sha2 = "0.10"
 nalgebra = { version = "0.33.3", default-features = false, features = ["std"] }
 npyz = "0.9.1"
 zip = { version = "2", default-features = false }
+rand = { version = "0.10.4", default-features = false }
+rand_chacha = "0.10.0"
+rand_distr = { version = "0.6.0", default-features = false }

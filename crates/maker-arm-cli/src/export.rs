@@ -333,6 +333,33 @@ pub(crate) fn urdf_arm(urdf: &Path) -> Result<(Vec<Link>, [dynamics::Body; ARM_D
     Ok((links.collect(), bodies))
 }
 
+/// The origins of the two jaw bodies in link_007's frame, at `JAW_FRACTION` of their travel:
+/// the joint origin plus the opening along the axis, as `mj/bench.py` `build_plant` places them.
+pub(crate) fn jaw_origins(urdf: &Path) -> Result<[Vec3; 2], String> {
+    let text = read_text(urdf)?;
+    let at = |e: String| format!("{}: {e}", urdf.display());
+    let doc = Document::parse(&text).map_err(|e| at(e.to_string()))?;
+    let jaw = |name: &str| -> Result<Vec3, String> {
+        let j = joint(&doc, name)?;
+        let travel = attr_f64(
+            child(joint(&doc, GRIPPER_JOINT_NAMES[0])?, "limit")?,
+            "upper",
+        )?;
+        let o = child(j, "origin")?;
+        let (p, r) = (floats(o.attribute("xyz"))?, floats(o.attribute("rpy"))?);
+        let axis = floats(child(j, "axis")?.attribute("xyz"))?;
+        let shift = mv(
+            &rpy(r[0], r[1], r[2]),
+            &axis.map(|a| a * JAW_FRACTION * travel),
+        );
+        Ok(std::array::from_fn(|k| p[k] + shift[k]))
+    };
+    Ok([
+        jaw(GRIPPER_JOINT_NAMES[0]).map_err(at)?,
+        jaw(GRIPPER_JOINT_NAMES[1]).map_err(at)?,
+    ])
+}
+
 /// `global_ik._CHAIN` of a URDF: the arm joints, then the fixed `grasp_center_joint`. Only
 /// `Chain::fk` reads it, so the joint box is open and the tool axes are zero.
 pub(crate) fn grasp_chain(urdf: &Path) -> Result<Chain, String> {

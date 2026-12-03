@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use clap::{error::ErrorKind, CommandFactory, Parser, Subcommand};
 use maker_arm::{ArmConfig, HoldController, Session, SimArm};
+use maker_arm_cli::excite::{self, ExciteOptions};
 use maker_arm_cli::export::{self, ExportOptions};
 use maker_arm_cli::files::ServeOptions;
 use maker_arm_cli::fixed_set;
@@ -167,6 +168,63 @@ enum Command {
         /// The report file to create
         #[arg(long)]
         report: PathBuf,
+    },
+    /// Design the identification excitations and the plans that run them (the lab's
+    /// real_excitation.py). The random draws are ChaCha8's, not numpy's: one seed gives one
+    /// design on every machine, but not the design that numpy gives for that seed
+    Excite {
+        /// The URDF: the arm chain and the nominal bodies
+        #[arg(long)]
+        urdf: PathBuf,
+        /// The profile (JSON) the plans run under, as serve --profile reads it
+        #[arg(long)]
+        profile: PathBuf,
+        /// The pose to swing about, in URDF joint coordinates: Q1,..,Q6
+        #[arg(long, value_parser = excite::floats::<6>)]
+        center: [f64; 6],
+        /// The seed of the draws
+        #[arg(long)]
+        seed: u64,
+        /// The directory for the trajectories and plans; it holds no file of the same name yet
+        #[arg(long)]
+        out_dir: PathBuf,
+        /// The farthest swing from the center, rad
+        #[arg(long, default_value_t = excite::AMPLITUDE_RAD)]
+        amplitude: f64,
+        /// Excitations to design; the last two are the held-out set
+        #[arg(long, default_value_t = excite::COUNT)]
+        count: usize,
+        /// Held poses of the held-out plan
+        #[arg(long, default_value_t = excite::STATIC_POSES)]
+        static_poses: usize,
+        /// The fundamental, Hz
+        #[arg(long, default_value_t = excite::WF_HZ)]
+        wf_hz: f64,
+        /// Harmonics per joint
+        #[arg(long, default_value_t = excite::HARMONICS)]
+        harmonics: usize,
+        /// The share of the profile's max_velocity a joint may reach
+        #[arg(long, default_value_t = excite::V_SCALE)]
+        v_scale: f64,
+        /// The length of an excitation, s: a whole number of periods
+        #[arg(long, default_value_t = excite::DURATION_S)]
+        duration_s: f64,
+        /// A speed ceiling, rad/s
+        #[arg(long)]
+        v_max: Option<f64>,
+        /// An acceleration ceiling, rad/s^2
+        #[arg(long)]
+        a_max: Option<f64>,
+        /// Cut each plan into runs of at most this many seconds under torque
+        #[arg(long)]
+        run_s: Option<f64>,
+        /// A point in the base frame (a camera, a pole) and the distance to keep every moving
+        /// link origin from it, m: X,Y,Z,R. It can be given more than once
+        #[arg(long, value_parser = excite::floats::<4>)]
+        avoid: Vec<[f64; 4]>,
+        /// The desk height: no link origin goes under it by less than 0.05 m, m
+        #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+        desk_z: f64,
     },
     /// Read the tracking metrics of recorded runs as one set (the lab's real_motion_read.py,
     /// motor side): tracking error, sway, jitter, drift, ripple, yield and drag
@@ -574,6 +632,51 @@ fn main() -> Result<(), String> {
         println!("{}", ripple::run(&o)?);
         return Ok(());
     }
+    if let Command::Excite {
+        urdf,
+        profile,
+        center,
+        seed,
+        out_dir,
+        amplitude,
+        count,
+        static_poses,
+        wf_hz,
+        harmonics,
+        v_scale,
+        duration_s,
+        v_max,
+        a_max,
+        run_s,
+        avoid,
+        desk_z,
+    } = cli.command
+    {
+        if cli.can.is_some() || cli.sim {
+            return Err("excite takes neither --can nor --sim".into());
+        }
+        let o = ExciteOptions {
+            urdf,
+            profile,
+            center,
+            seed,
+            out_dir,
+            amplitude,
+            count,
+            static_poses,
+            wf_hz,
+            harmonics,
+            v_scale,
+            duration_s,
+            v_max,
+            a_max,
+            run_s,
+            avoid,
+            desk_z,
+        };
+        println!("{}", excite::run(&o)?);
+        return Ok(());
+    }
     if let Command::Read {
         urdf,
         tip_offset,
@@ -882,6 +985,7 @@ fn main() -> Result<(), String> {
         | Command::Friction { .. }
         | Command::FixedSet { .. }
         | Command::Ripple { .. }
+        | Command::Excite { .. }
         | Command::Read { .. }
         | Command::Judge { .. }
         | Command::Release { .. }
