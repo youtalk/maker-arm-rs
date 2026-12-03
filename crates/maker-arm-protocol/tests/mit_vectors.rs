@@ -236,3 +236,10 @@ fn fault_text_names_the_vendor_bits() {
     );
     assert_eq!(fault_text(1 << 6), "bit 6");
 }
+
+#[test]
+fn gear_ratio_of_each_model() {
+    assert_eq!(maker_arm_protocol::gear_ratio("RS00"), Some(10.0));
+    assert_eq!(maker_arm_protocol::gear_ratio("RS02"), Some(7.75));
+    assert_eq!(maker_arm_protocol::gear_ratio("RS99"), None);
+}

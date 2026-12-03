@@ -70,6 +70,15 @@ pub fn motor_params(model: &str) -> Option<&'static MotorParams> {
     }
 }
 
+/// The gear ratio of a motor model: rotor turns per joint turn.
+pub fn gear_ratio(model: &str) -> Option<f64> {
+    match model {
+        "RS00" => Some(10.0),
+        "RS02" => Some(7.75),
+        _ => None,
+    }
+}
+
 /// One standard CAN frame: an 11-bit id and an 8-byte payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Frame {
