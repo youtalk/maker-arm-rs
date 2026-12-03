@@ -29,9 +29,10 @@ agree byte for byte. See [NOTICE](NOTICE) for the attribution details.
   continuity-constrained paths), exposed to Python as `maker_arm_rs.Kinematics`.
 - `crates/maker-arm-cli`: `scan`, `doctor`, `zero`, and `hold` (typed-RELEASE
   safety gate, then a 2 s torque ramp before the disable), against
-  `--can <iface>` or `--sim`. It also has the `serve` daemon and the commands
-  that read recorded runs (`ident`, `samples`, `ripple`, `friction`, `read`,
-  `judge`), both described below. No command clears a motor fault. To clear one,
+  `--can <iface>` or `--sim`. It also has the `serve` daemon, the commands that
+  make a plan and run it (`excite`, `fixed-set`, `run`) and the commands that read
+  recorded runs (`ident`, `samples`, `ripple`, `friction`, `read`, `judge`), all
+  described below. No command clears a motor fault. To clear one,
   fix the cause, then press and release the emergency stop, or run the vendor
   `maker-arm scan --clear-faults`.
 
@@ -144,6 +145,76 @@ Hold rules:
 - On `sim` or `vcan`, the daemon ends with its command client. Pass `--persist` to keep it running. A release in flight ends first.
 - The daemon clamps each arm joint of a command into its limits, as the control loop does, and Activate takes the measured pose clamped the same way. A clamped command more than 0.05 rad from the last target is refused. Each accepted command that the clamp changed adds one to `clamped` in `status`. Thus the first command at the measured pose is accepted, also for a joint that rests outside its limit. After a refusal the daemon holds until the client sends Deactivate and then Activate.
 
+## Plan and run
+
+Three commands make a plan and play it on the daemon, with no ROS 2. `excite` and `fixed-set` write plans and open no bus. `run` moves the arm.
+
+A plan is a JSON file with a list of segments:
+
+```json
+{"segments": [{"traj": "settle.npz"}, {"hold": 10.0}, {"prompt": "Push the tip down for 5 s.", "record": "push_5n"}]}
+```
+
+- `hold`: the arm keeps its pose for that many seconds.
+- `traj`: a trajectory file beside the plan, at 200 Hz from 0. It is a `.npz` file, as numpy's `savez` writes it. Its arrays are `t` (N), `q` (N, 6) in rad and `grip` (N). `run` does not send `grip`.
+- `prompt`: the arm keeps its pose, `run` prints the text and waits for one line of input. The answer goes into the marks file under the `record` label.
+
+### Design the excitations
+
+```sh
+maker-arm-cli excite --urdf ARM.urdf --profile PROFILE --center 0,-1.1,1.4,-0.7,0,0 --seed 1 \
+    --v-max 1.8 --a-max 3.6 --run-s 150 --avoid 0.3,0,0.7,0.25 --out-dir PLANS
+```
+
+`excite` designs the runs that `ident` reads. An excitation is a Fourier series per joint that starts and ends at rest, inside the joint limits and at most `--amplitude` from `--center`. The static poses are held poses about the same center. `excite` writes `plan_fit.json` (every excitation but the last two) and `plan_heldout.json` (the last two and the static poses). `--run-s` cuts them into runs of that length, so a motor does not get too hot. The files are then `plan_fit_0.json`, `plan_fit_1.json` and so on.
+
+`excite` refuses a design in which a link comes within 5 cm of the desk (`--desk-z`). It also refuses a link inside a sphere of `--avoid`, for a camera: x, y, z and the radius in meters. It checks the origins of the links and of the jaws, not their shapes. Look at the swept volume on your own rig before the first run.
+
+A seed gives the same design on every machine.
+
+### Write the fixed set
+
+```sh
+maker-arm-cli fixed-set --profile PROFILE --pose 0,-0.95,1.2,-0.7,-0.1,0 --out-dir PLANS
+```
+
+`fixed-set` writes two plans about the work pose `--pose`. Plan A holds transports between poses, a 60 s hold and two prompts for a yield test. Plan B holds slow sweeps of every joint at 0.05, 0.15 and 0.25 rad/s. `ripple`, `friction` and `read` use the sweeps. One run of plan A and one run of plan B are one set of `judge`.
+
+### Run a plan
+
+`run` is the command client of a `serve` daemon. Start the daemon with `--telemetry`, play the plan, then release and stop:
+
+```sh
+maker-arm-cli serve --interface can0 --profile PROFILE --dynamics MODEL --params PARAMS --telemetry NAME.jsonl
+maker-arm-cli run --interface can0 --plan PLANS/plan_b.json --profile PROFILE --marks NAME.marks.json \
+    --home HOME --park PARK
+maker-arm-cli release --interface can0
+maker-arm-cli stop --interface can0
+```
+
+`serve` turns the torque on. Support the arm, and keep a person at the emergency stop for the whole run. `run` itself never enables and never releases the motors.
+
+What `run` does:
+
+1. It checks the plan before it opens the socket. Each trajectory must stay inside the limits of the profile less 0.1 rad, and under `--v-max` (2.0 rad/s) and `--a-max` (4.0 rad/s^2).
+2. It refuses a daemon that is in a fault or released, and a hottest motor that is not under `--start-temp` (45 C). Then it asks you to type `yes`. `--yes` skips the question.
+3. It activates and sends one command every 10 ms until it leaves. The first command is the measured pose.
+4. With `--home` it first walks to that pose. It refuses a start that is over 0.6 rad from `--home` in a joint. Use the pose just above the rest of your arm.
+5. It plays the segments. Before a trajectory it walks to the first row with a minimum-jerk move.
+6. With `--park` it walks to that pose at the end. Use a pose near the rest, because a release in a raised pose drops the arm.
+
+The jaw gets one gap in every command: `--jaw` in meters, where 0 is closed. With no `--jaw`, it is the gap measured at the start.
+
+`run` cuts the plan and writes the reason into the marks file in these cases:
+
+- The daemon reports a fault, a release or a refused command.
+- A motor reaches `--stop-temp` (60 C). With `--park`, the arm still walks there.
+- The daemon does not answer.
+- The input ends at a prompt.
+- You press Ctrl-C.
+
+After every cut but the temperature cut, the arm holds where it is. `run` always sends Deactivate before it leaves, so the daemon holds the last pose and the next `run` can start.
+
 ## Identify and tune from recorded runs
 
 Six commands read recorded runs. They open no bus and need no arm. With them you identify the dynamics model of your arm, fit two corrections of the tracking controller, and read how well the arm tracks.
@@ -153,13 +224,13 @@ A run is two files in one directory:
 - `NAME.jsonl`: the telemetry that `maker-arm-cli serve --telemetry NAME.jsonl` records. It holds every tick of the control loop and of the tracking controller.
 - `NAME.marks.json`: the marks that the run client writes. A mark is one segment of the plan, with its start and its end in unix nanoseconds.
 
-A command takes the path of the telemetry file and finds the marks file beside it. This repository has no run client yet. The runs so far come from the scripts of maker-arm-lab, which play a plan through ROS 2.
+A command takes the path of the telemetry file and finds the marks file beside it. `maker-arm-cli run` writes the marks file (see "Plan and run" below).
 
 The marks file has this layout:
 
 ```json
 {
-  "schema": "maker-arm-lab/daemon-marks/1",
+  "schema": "maker-arm/marks/1",
   "profile": {},
   "segments": [
     {"kind": "traj", "label": "exc_00.npz", "start_unix_ns": 1796265118276570099, "end_unix_ns": 1796265119328412527}
