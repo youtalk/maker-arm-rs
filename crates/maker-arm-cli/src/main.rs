@@ -12,6 +12,7 @@ use maker_arm_cli::motion;
 use maker_arm_cli::ripple::{self, RippleOptions};
 use maker_arm_transport::{BusLock, CanBackend};
 
+mod run;
 mod serve;
 mod telemetry;
 
@@ -240,6 +241,49 @@ enum Command {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
+    /// Play a plan on a serve daemon as its command client, and write the marks of its
+    /// segments. It never enables and never releases
+    Run {
+        /// The plan (JSON): hold, traj and prompt segments
+        #[arg(long)]
+        plan: PathBuf,
+        /// The daemon's profile file: the plan is checked against it, and the marks carry it
+        #[arg(long)]
+        profile: PathBuf,
+        /// The marks file to create, NAME.marks.json beside the telemetry NAME.jsonl
+        #[arg(long)]
+        marks: PathBuf,
+        /// The daemon's interface
+        #[arg(long, default_value = "can0")]
+        interface: String,
+        /// Default: $XDG_RUNTIME_DIR/maker-arm-<interface>.sock
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// Walk here first, from a measured pose at most 0.6 rad away (six joints, rad)
+        #[arg(long, value_name = "Q1,..,Q6", value_parser = run::parse_pose, allow_hyphen_values = true)]
+        home: Option<[f64; 6]>,
+        /// Walk here at the end, and after a temperature cut (six joints, rad)
+        #[arg(long, value_name = "Q1,..,Q6", value_parser = run::parse_pose, allow_hyphen_values = true)]
+        park: Option<[f64; 6]>,
+        /// The jaw gap of every command, m; 0 is closed. Default: the gap measured at the start
+        #[arg(long)]
+        jaw: Option<f64>,
+        /// rad/s: the peak joint speed of a trajectory
+        #[arg(long, default_value_t = maker_arm_cli::plan::MAX_VELOCITY)]
+        v_max: f64,
+        /// rad/s^2: the peak joint acceleration of a trajectory
+        #[arg(long, default_value_t = maker_arm_cli::plan::MAX_ACCELERATION)]
+        a_max: f64,
+        /// C: refuse to start unless the hottest motor is below this
+        #[arg(long, default_value_t = run::START_TEMP_C)]
+        start_temp: f64,
+        /// C: cut the run unless the hottest motor stays below this
+        #[arg(long, default_value_t = run::STOP_TEMP_C)]
+        stop_temp: f64,
+        /// Skip the typed yes
+        #[arg(long)]
+        yes: bool,
+    },
     /// Own the arm as a daemon for ROS 2: track a client's targets over a Unix socket, and
     /// hold when the client stops
     Serve {
@@ -355,6 +399,46 @@ fn main() -> Result<(), String> {
             telemetry,
         };
         return serve::run(&o, check);
+    }
+    if let Command::Run {
+        plan,
+        profile,
+        marks,
+        interface,
+        socket,
+        home,
+        park,
+        jaw,
+        v_max,
+        a_max,
+        start_temp,
+        stop_temp,
+        yes,
+    } = cli.command
+    {
+        if cli.can.is_some() || cli.sim {
+            Cli::command()
+                .error(
+                    ErrorKind::ArgumentConflict,
+                    "run takes --interface, not --can or --sim",
+                )
+                .exit();
+        }
+        return run::run(&run::Options {
+            plan,
+            profile,
+            marks,
+            interface,
+            socket,
+            home,
+            park,
+            jaw,
+            v_max,
+            a_max,
+            start_temp,
+            stop_temp,
+            yes,
+        });
     }
     if let Command::Export {
         urdf,
@@ -761,6 +845,7 @@ fn main() -> Result<(), String> {
             let _ = writeln!(std::io::stdout(), "torque released.");
         }
         Command::Serve { .. }
+        | Command::Run { .. }
         | Command::Export { .. }
         | Command::Ident { .. }
         | Command::Samples { .. }
