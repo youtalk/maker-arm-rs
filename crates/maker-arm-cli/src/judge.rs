@@ -49,6 +49,8 @@ pub struct Options {
     /// `None` in the short form.
     pub aim: Option<String>,
     pub short: bool,
+    /// Tolerance shares that replace those of `SHARES`, by metric.
+    pub shares: Vec<(String, f64)>,
     pub session: Vec<PathBuf>,
     pub no_push: bool,
     pub targets: PathBuf,
@@ -269,8 +271,24 @@ fn check(check: &str, metric: &str, value: Option<f64>, reference: Option<f64>, 
         "reason": reason})
 }
 
+/// `--share METRIC=VALUE`: a metric of `SHARES` and a share above 0 and at most 1.
+pub fn parse_share(text: &str) -> Result<(String, f64), String> {
+    let known = || SHARES.map(|s| s.0).join(", ");
+    let (metric, value) = text
+        .split_once('=')
+        .ok_or_else(|| format!("{text:?} is not METRIC=VALUE"))?;
+    if !SHARES.iter().any(|s| s.0 == metric) {
+        return Err(format!("{metric:?} is not one of {}", known()));
+    }
+    match value.parse::<f64>() {
+        Ok(v) if v > 0.0 && v <= 1.0 => Ok((metric.to_string(), v)),
+        _ => Err(format!("{value:?} is not a share above 0 and at most 1")),
+    }
+}
+
 /// `(sets, metrics, checks)` of the rule.
 fn judge(
+    shares: &[(&str, f64); 5],
     reference: &[Value],
     layer: &[Value],
     aim: Option<&str>,
@@ -283,7 +301,7 @@ fn judge(
     let mut metrics = Map::new();
     let mut outcomes = BTreeMap::new();
     let mut values = BTreeMap::new();
-    for (i, (metric, share)) in SHARES.iter().enumerate() {
+    for (i, (metric, share)) in shares.iter().enumerate() {
         let col: Vec<Option<f64>> = ref_sets.iter().map(|s| s[i]).collect();
         let lay: Vec<Option<f64>> = layer_sets.iter().map(|s| s[i]).collect();
         let (r, v) = (mean(&col), mean(&lay));
@@ -357,7 +375,7 @@ fn judge(
             worst.is_some_and(|v| v >= bars[1]),
         ));
     }
-    let names: Vec<&str> = SHARES.iter().map(|s| s.0).collect();
+    let names: Vec<&str> = shares.iter().map(|s| s.0).collect();
     let by_arm = |sets: &[Vec<Option<f64>>]| {
         let rows = sets.iter().map(|s| {
             names
@@ -417,7 +435,14 @@ pub fn run(o: &Options) -> Result<String, String> {
         .chain(others.iter().map(|r| ("other", r)))
         .collect();
     let (order, largest_pause_s) = session(&all, &ORDER[..counts.0 + counts.1])?;
+    let mut shares = SHARES;
+    for (metric, value) in &o.shares {
+        if let Some(s) = shares.iter_mut().find(|s| s.0 == metric) {
+            s.1 = *value;
+        }
+    }
     let (sets, metrics, checks) = judge(
+        &shares,
         &reference,
         &layer,
         o.aim.as_deref(),
@@ -449,6 +474,12 @@ pub fn run(o: &Options) -> Result<String, String> {
     });
     if o.short {
         body["form"] = json!("short");
+    }
+    if !o.shares.is_empty() {
+        body["shares"] = shares
+            .iter()
+            .map(|s| (s.0.to_string(), json!(s.1)))
+            .collect();
     }
     if let Some(dir) = o.out.parent() {
         std::fs::create_dir_all(dir)

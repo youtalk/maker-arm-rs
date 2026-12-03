@@ -260,6 +260,56 @@ fn the_short_form_reads_three_sets_and_no_aim() {
 }
 
 #[test]
+fn a_share_replaces_the_floor_of_one_tolerance() {
+    // A tip tracking 5 % over the reference: worse under the 3 % share, the same under 6 %.
+    let lay = Set {
+        tracking: 1.89,
+        slow: 0.003,
+        ..Set::default()
+    };
+    let r = judge(
+        &reference(&Set::default()),
+        &layer(&lay),
+        "slow_tracking",
+        &[],
+        &[],
+    );
+    assert_eq!(r.failed(), ["guard:tracking_rms"]);
+    assert!(r.body.unwrap().get("shares").is_none());
+    let more = ["--share", "tracking_rms=0.06"];
+    let r = judge(
+        &reference(&Set::default()),
+        &layer(&lay),
+        "slow_tracking",
+        &[],
+        &more,
+    );
+    let body = r.body.as_ref().unwrap();
+    assert!(r.ok() && body["adopted"] == true);
+    close(
+        num(&body["metrics"]["tracking_rms"]["tolerance"]),
+        0.06 * 1.8,
+    );
+    close(num(&body["shares"]["tracking_rms"]), 0.06);
+    close(num(&body["shares"]["stop_sway"]), 0.10);
+    for bad in [
+        "tracking=0.06",
+        "tracking_rms=0",
+        "tracking_rms=2",
+        "tracking_rms",
+    ] {
+        let r = judge(
+            &reference(&Set::default()),
+            &layer(&lay),
+            "slow_tracking",
+            &[],
+            &["--share", bad],
+        );
+        assert!(!r.ok(), "{bad}");
+    }
+}
+
+#[test]
 fn the_aim_needs_more_than_the_tolerance() {
     // A gain of 10 % is inside the 13 % of slow_tracking: the same, so not adopted.
     let lay = Set {

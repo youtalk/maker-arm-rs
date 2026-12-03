@@ -264,6 +264,9 @@ enum Command {
         /// reference, layer, reference, and no aim
         #[arg(long)]
         short: bool,
+        /// Replace the tolerance share of a metric, as METRIC=VALUE (tracking_rms=0.06)
+        #[arg(long = "share", value_parser = judge::parse_share)]
+        shares: Vec<(String, f64)>,
         /// Motion reads of the other sets of the same session
         #[arg(long, num_args = 1..)]
         session: Vec<PathBuf>,
@@ -706,6 +709,7 @@ fn main() -> Result<(), String> {
         layer,
         aim,
         short,
+        shares,
         session,
         no_push,
         targets,
@@ -720,6 +724,7 @@ fn main() -> Result<(), String> {
             layer,
             aim,
             short,
+            shares,
             session,
             no_push,
             targets,
