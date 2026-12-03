@@ -4,7 +4,9 @@
 pub mod export;
 pub mod files;
 pub mod ident;
+pub mod ripple;
 pub mod runlog;
+pub mod sweep;
 pub mod wire;
 
 use maker_arm::{ArmConfig, JointConfig, MotorModel};
