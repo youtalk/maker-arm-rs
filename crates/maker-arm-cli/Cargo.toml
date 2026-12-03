@@ -17,7 +17,7 @@ maker-arm-protocol = { path = "../maker-arm-protocol" }
 maker-arm-transport = { path = "../maker-arm-transport" }
 clap = { version = "4", features = ["derive"] }
 ctrlc = { version = "3", features = ["termination"] }
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 roxmltree = "0.21.1"
 sha2 = "0.10"
 nalgebra = { version = "0.33.3", default-features = false, features = ["std"] }

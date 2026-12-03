@@ -7,6 +7,7 @@ use maker_arm_cli::export::{self, ExportOptions};
 use maker_arm_cli::files::ServeOptions;
 use maker_arm_cli::friction;
 use maker_arm_cli::ident::{self, IdentOptions};
+use maker_arm_cli::judge;
 use maker_arm_cli::motion;
 use maker_arm_cli::ripple::{self, RippleOptions};
 use maker_arm_transport::{BusLock, CanBackend};
@@ -171,6 +172,31 @@ enum Command {
         #[arg(long, required = true, num_args = 1..)]
         logs: Vec<PathBuf>,
         /// The read file to create
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Judge one correction layer by the pre-registered A/B rule, from the motion reads of five
+    /// sets, and write the verdict
+    Judge {
+        /// Motion reads of the three sets of the reference arm
+        #[arg(long, required = true, num_args = 3)]
+        reference: Vec<PathBuf>,
+        /// Motion reads of the two sets of the arm with the layer
+        #[arg(long, required = true, num_args = 2)]
+        layer: Vec<PathBuf>,
+        /// The metric the layer aims at
+        #[arg(long, value_parser = ["slow_pulse", "slow_tracking", "free_residual_rms"])]
+        aim: String,
+        /// Motion reads of the other sets of the same session
+        #[arg(long, num_args = 1..)]
+        session: Vec<PathBuf>,
+        /// The session did not push: leave the push yield bar out
+        #[arg(long)]
+        no_push: bool,
+        /// The targets and yield bars (JSON)
+        #[arg(long)]
+        targets: PathBuf,
+        /// The verdict file to create
         #[arg(long)]
         out: PathBuf,
     },
@@ -453,6 +479,31 @@ fn main() -> Result<(), String> {
         println!("{}", motion::run(&o)?);
         return Ok(());
     }
+    if let Command::Judge {
+        reference,
+        layer,
+        aim,
+        session,
+        no_push,
+        targets,
+        out,
+    } = cli.command
+    {
+        if cli.can.is_some() || cli.sim {
+            return Err("judge takes neither --can nor --sim".into());
+        }
+        let o = judge::Options {
+            reference,
+            layer,
+            aim,
+            session,
+            no_push,
+            targets,
+            out,
+        };
+        println!("{}", judge::run(&o)?);
+        return Ok(());
+    }
     match &cli.command {
         Command::Release {
             interface,
@@ -716,6 +767,7 @@ fn main() -> Result<(), String> {
         | Command::Friction { .. }
         | Command::Ripple { .. }
         | Command::Read { .. }
+        | Command::Judge { .. }
         | Command::Release { .. }
         | Command::Enable { .. }
         | Command::Status { .. }
