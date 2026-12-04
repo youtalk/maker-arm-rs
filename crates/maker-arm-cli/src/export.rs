@@ -4,7 +4,8 @@
 //! maker-arm-rs holds no robot data: the URDF is always an input.
 
 use crate::files::{self, dynamics_from_json, profile_from_json};
-use maker_arm::kinematics::ARM_DOF;
+use maker_arm::dynamics;
+use maker_arm::kinematics::{Link, ARM_DOF};
 use maker_arm::ArmConfig;
 use roxmltree::{Document, Node};
 use serde_json::{json, Map, Value};
@@ -26,15 +27,15 @@ const ARM_JOINT_NAMES: [&str; ARM_DOF] = [
 /// `assets.urdf_prep.GRIPPER_JOINT_NAMES`.
 const GRIPPER_JOINT_NAMES: [&str; 2] = ["gripper_left_joint", "gripper_right_joint"];
 /// `core.dynamics_model.ARM_LINKS`.
-const ARM_LINKS: [&str; ARM_DOF] = [
+pub(crate) const ARM_LINKS: [&str; ARM_DOF] = [
     "link_002", "link_003", "link_004", "link_005", "link_006", "link_007",
 ];
 /// `core.dynamics_model.JAW_LINKS`.
 const JAW_LINKS: [&str; 2] = ["gripper_left", "gripper_right"];
 /// `assets.urdf_prep.MOUNT_RPY`: the CAD's Y-up base to world Z-up, then a yaw of pi.
-const MOUNT_RPY: [f64; 3] = [std::f64::consts::FRAC_PI_2, 0.0, std::f64::consts::PI];
+pub(crate) const MOUNT_RPY: [f64; 3] = [std::f64::consts::FRAC_PI_2, 0.0, std::f64::consts::PI];
 /// `core.dynamics_model.GRAVITY`.
-const GRAVITY: [f64; 3] = [0.0, 0.0, -9.81];
+pub(crate) const GRAVITY: [f64; 3] = [0.0, 0.0, -9.81];
 /// `core.dynamics_model.JAW_FRACTION`: the lumped jaws sit at half their travel.
 const JAW_FRACTION: f64 = 0.5;
 
@@ -280,20 +281,10 @@ fn dynamics_spec(
     armature: Value,
     provenance: Value,
 ) -> Result<Value, String> {
-    let mut links = Vec::new();
-    for name in ARM_JOINT_NAMES {
-        let j = joint(doc, name)?;
-        let axis = match j.children().find(|n| n.has_tag_name("axis")) {
-            Some(a) => json!(floats(a.attribute("xyz"))?),
-            None => Value::Null,
-        };
-        let o = child(j, "origin")?;
-        links.push(json!([
-            floats(o.attribute("xyz"))?,
-            floats(o.attribute("rpy"))?,
-            axis
-        ]));
-    }
+    let links: Vec<Value> = chain_links(doc)?
+        .iter()
+        .map(|(xyz, rpy, axis)| json!([xyz, rpy, axis]))
+        .collect();
     let mut m = Map::new();
     m.insert("mount_rpy".into(), json!(MOUNT_RPY));
     m.insert("links".into(), json!(links));
@@ -303,6 +294,42 @@ fn dynamics_spec(
     m.insert("armature".into(), armature);
     m.insert("provenance".into(), provenance);
     Ok(Value::Object(m))
+}
+
+/// `urdf_prep.chain_links` of the arm joints: (xyz, rpy, axis), the axis None for a fixed joint.
+fn chain_links(doc: &Document) -> Result<Vec<(Vec3, Vec3, Option<Vec3>)>, String> {
+    ARM_JOINT_NAMES
+        .iter()
+        .map(|name| {
+            let j = joint(doc, name)?;
+            let axis = j.children().find(|n| n.has_tag_name("axis"));
+            let axis = axis.map(|a| floats(a.attribute("xyz"))).transpose()?;
+            let o = child(j, "origin")?;
+            Ok((
+                floats(o.attribute("xyz"))?,
+                floats(o.attribute("rpy"))?,
+                axis,
+            ))
+        })
+        .collect()
+}
+
+/// The arm chain and the nominal bodies of a URDF (`chain_links`, `urdf_bodies`), checked as
+/// `--sim` checks them.
+pub(crate) fn urdf_arm(urdf: &Path) -> Result<(Vec<Link>, [dynamics::Body; ARM_DOF]), String> {
+    let text = read_text(urdf)?;
+    let at = |e: String| format!("{}: {e}", urdf.display());
+    let doc = Document::parse(&text).map_err(|e| at(e.to_string()))?;
+    check_chain(&doc).map_err(at)?;
+    let links = chain_links(&doc).map_err(at)?;
+    let links = links.into_iter().map(|(x, r, a)| Link::new(x, r, a));
+    let bodies: Vec<_> = urdf_bodies(&doc)
+        .map_err(at)?
+        .into_iter()
+        .map(|(mass, com, inertia)| dynamics::Body { mass, com, inertia })
+        .collect();
+    let bodies = bodies.try_into().map_err(|_| at("not six bodies".into()))?;
+    Ok((links.collect(), bodies))
 }
 
 /// The arm joints must chain link_002 to link_007 and both jaws must hang on link_007, or the

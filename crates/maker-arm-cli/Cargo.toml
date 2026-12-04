@@ -20,3 +20,4 @@ ctrlc = { version = "3", features = ["termination"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 roxmltree = "0.21.1"
 sha2 = "0.10"
+nalgebra = { version = "0.33.3", default-features = false, features = ["std"] }

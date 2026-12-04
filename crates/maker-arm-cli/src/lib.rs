@@ -3,6 +3,7 @@
 
 pub mod export;
 pub mod files;
+pub mod ident;
 pub mod runlog;
 pub mod wire;
 
