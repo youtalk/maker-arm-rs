@@ -5,6 +5,7 @@ use clap::{error::ErrorKind, CommandFactory, Parser, Subcommand};
 use maker_arm::{ArmConfig, HoldController, Session, SimArm};
 use maker_arm_cli::export::{self, ExportOptions};
 use maker_arm_cli::files::ServeOptions;
+use maker_arm_cli::friction;
 use maker_arm_cli::ident::{self, IdentOptions};
 use maker_arm_cli::ripple::{self, RippleOptions};
 use maker_arm_transport::{BusLock, CanBackend};
@@ -116,6 +117,19 @@ enum Command {
         #[arg(long, value_name = "none|N")]
         hold_steps: String,
         /// The file to create
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Fit the low-speed term of the friction law from the slow sweeps of recorded runs and write
+    /// the dynamics file that carries it
+    Friction {
+        /// Telemetry files (NAME.jsonl, with NAME.marks.json beside them) to fit
+        #[arg(long, required = true, num_args = 1..)]
+        logs: Vec<PathBuf>,
+        /// The dynamics file (JSON) that the runs used, as serve --dynamics reads it
+        #[arg(long)]
+        dynamics: PathBuf,
+        /// The dynamics file to create
         #[arg(long)]
         out: PathBuf,
     },
@@ -356,6 +370,25 @@ fn main() -> Result<(), String> {
         }
         ident::samples(&logs, ident::parse_hold_steps(&hold_steps)?, &out)?;
         println!("{}", out.display());
+        return Ok(());
+    }
+    if let Command::Friction {
+        logs,
+        dynamics,
+        out,
+    } = cli.command
+    {
+        if cli.can.is_some() || cli.sim {
+            return Err("friction takes neither --can nor --sim".into());
+        }
+        println!(
+            "{}",
+            friction::run(&friction::Options {
+                logs,
+                dynamics,
+                out
+            })?
+        );
         return Ok(());
     }
     if let Command::Ripple {
@@ -639,6 +672,7 @@ fn main() -> Result<(), String> {
         | Command::Export { .. }
         | Command::Ident { .. }
         | Command::Samples { .. }
+        | Command::Friction { .. }
         | Command::Ripple { .. }
         | Command::Release { .. }
         | Command::Enable { .. }
