@@ -1,6 +1,7 @@
 //! Command cores for the maker-arm CLI, kept terminal-free so they run
 //! against SimArm in tests. Rendering lives in main.rs.
 
+pub mod excite;
 pub mod export;
 pub mod files;
 pub mod fixed_set;

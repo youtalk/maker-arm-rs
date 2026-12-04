@@ -235,7 +235,7 @@ fn consistent_prior(p: &[f64], nominal: &[Body; ARM_DOF]) -> Params {
 }
 
 /// `COLUMN_NAMES[i]`: `link.param` for the rigid-body columns, then `jN.term`.
-fn column_name(i: usize) -> String {
+pub(crate) fn column_name(i: usize) -> String {
     if i < N_RIGID {
         let (b, k) = (i / PARAMS_PER_BODY, i % PARAMS_PER_BODY);
         format!("{}.{}", export::ARM_LINKS[b], RIGID_NAMES[k])
@@ -330,6 +330,9 @@ fn friction_columns(dq: &[JointRow], ddq: &[JointRow], vs: f64, eps: f64) -> DMa
     out
 }
 
+/// The condition number, the count of base columns and the columns left out with their residuals.
+pub(crate) type Condition = (f64, usize, Vec<(usize, f64)>);
+
 /// `condition_number`: the condition number of the base columns of `a`, each scaled to unit
 /// norm, how many there are, and the columns left out as (index, residual), largest residual
 /// first. The base columns are picked greedily on `R` of a QR. A column within `COND_TOL` of
@@ -337,7 +340,7 @@ fn friction_columns(dq: &[JointRow], ddq: &[JointRow], vs: f64, eps: f64) -> DMa
 /// Columns that tie in exact arithmetic are picked by rounding. So another QR (numpy's LAPACK)
 /// can keep another member of a dependent group and read another condition number, with the
 /// same count of base columns.
-fn condition_number(a: &DMatrix<f64>) -> (f64, usize, Vec<(usize, f64)>) {
+fn condition_number(a: &DMatrix<f64>) -> Condition {
     let norms: Vec<f64> = a.column_iter().map(|c| c.norm()).collect();
     let top = norms.iter().fold(0.0_f64, |m, &v| m.max(v));
     let keep: Vec<usize> = (0..a.ncols()).filter(|&i| norms[i] > 1e-9 * top).collect();
@@ -376,6 +379,32 @@ fn condition_number(a: &DMatrix<f64>) -> (f64, usize, Vec<(usize, f64)>) {
     dropped.sort_by(|p, q| q.1.total_cmp(&p.1));
     let s = r.select_columns(&sel).singular_values();
     (s.max() / s.min(), sel.len(), dropped)
+}
+
+/// `excitation_condition`'s `stride`: the fit reads every tenth sample of a trajectory.
+const EXCITATION_STRIDE: usize = 10;
+
+/// `excitation_condition`: `condition_number` of the regressor the fit would stack from `trajs`
+/// (each its `q`, `dq` and `ddq`), every `EXCITATION_STRIDE`-th sample, with the friction
+/// columns at the middle of each grid. The nominal bodies come from `urdf`.
+pub(crate) fn excitation_condition(
+    urdf: &Path,
+    trajs: &[[&[JointRow]; 3]],
+) -> Result<Condition, String> {
+    let arm = Arm::read(urdf)?;
+    let [mut q, mut dq, mut ddq] = [(); 3].map(|()| Vec::new());
+    for [tq, tdq, tddq] in trajs {
+        for (all, rows) in [&mut q, &mut dq, &mut ddq].into_iter().zip([tq, tdq, tddq]) {
+            all.extend(rows.iter().step_by(EXCITATION_STRIDE));
+        }
+    }
+    let yr = regressor(&arm, &linear_params(&arm.nominal), &q, &dq, &ddq)
+        .map_err(|(_, detail)| detail)?;
+    let fr = friction_columns(&dq, &ddq, STRIBECK_GRID[1], EPS_GRID[1]);
+    let mut a = DMatrix::zeros(yr.nrows(), N_COLUMNS);
+    a.columns_mut(0, N_RIGID).copy_from(&yr);
+    a.columns_mut(N_RIGID, N_FRICTION).copy_from(&fr);
+    Ok(condition_number(&a))
 }
 
 // --- the fit -----------------------------------------------------------------------------
