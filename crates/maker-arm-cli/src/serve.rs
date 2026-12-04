@@ -31,7 +31,7 @@ const LEAD_S: f64 = 0.02; // INITIAL: V2 checks the tracking lag
 /// A Following client silent this long is reported as Holding.
 const STREAM_TIMEOUT_S: f64 = 0.1; // INITIAL: spec section 6.1
 /// An arm joint further than this from the last accepted target, after the clamp, is refused.
-const JUMP_MAX_RAD: f64 = 0.05; // INITIAL: 5 rad/s at 100 Hz, the clamp's max_velocity
+pub(crate) const JUMP_MAX_RAD: f64 = 0.05; // INITIAL: 5 rad/s at 100 Hz, the clamp's max_velocity
 /// The gripper target leads the measured angle by at most this spring torque, closing only.
 /// The vendor SDK (`maker_arm/gripper.py`) caps the closing side at `max(1, 2 x hold)` Nm,
 /// with a default hold of 0.5 Nm. Opening is not capped: a window there held the jaw shut.
@@ -60,11 +60,11 @@ static SIGNALED: AtomicBool = AtomicBool::new(false);
 
 /// Best-effort output. `println!` panics on a closed stdout, and a panic in the accept loop
 /// would unwind past the running arm.
-fn say(line: &str) {
+pub(crate) fn say(line: &str) {
     let _ = writeln!(std::io::stdout(), "{line}");
 }
 
-fn log(line: &str) {
+pub(crate) fn log(line: &str) {
     let _ = writeln!(std::io::stderr(), "{line}");
 }
 
@@ -970,7 +970,7 @@ fn finish(d: &Daemon, socket: &Path, why: &str) -> ! {
     std::process::exit(0);
 }
 
-fn mode_name(m: Mode) -> &'static str {
+pub(crate) fn mode_name(m: Mode) -> &'static str {
     match m {
         Mode::Holding => "holding",
         Mode::Following => "following",
@@ -981,7 +981,7 @@ fn mode_name(m: Mode) -> &'static str {
 }
 
 /// Connects as `role` and sends the Hello. Without a daemon the error names the socket.
-fn connect(socket: &Path, role: Role) -> Result<UnixStream, String> {
+pub(crate) fn connect(socket: &Path, role: Role) -> Result<UnixStream, String> {
     let mut s = UnixStream::connect(socket)
         .map_err(|e| format!("no daemon on {}: {e}", socket.display()))?;
     s.set_read_timeout(Some(Duration::from_secs(10)))

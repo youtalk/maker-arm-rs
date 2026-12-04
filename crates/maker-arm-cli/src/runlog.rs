@@ -1,6 +1,7 @@
 //! A run of the daemon as columns: `serve --telemetry NAME.jsonl` joined with the marks file
 //! `NAME.marks.json` that a run client writes beside it (schema
-//! `maker-arm-lab/daemon-marks/1`). The rules equal the lab's `real/daemon_log.py`: a cut last
+//! `maker-arm-lab/daemon-marks/1` from the lab's client, `maker-arm/marks/1` from `run`; the
+//! reader does not check it). The rules equal the lab's `real/daemon_log.py`: a cut last
 //! line is dropped, the clock offset is the smallest (unix - `t`) over the drains, the segments
 //! move to the daemon's clock through it, and a loop row takes the tracking row with
 //! `tick_t == t` (`ident/fit.py`).
