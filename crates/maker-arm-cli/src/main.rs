@@ -344,7 +344,8 @@ enum Command {
         /// Walk here at the end, and after a temperature cut (six joints, rad)
         #[arg(long, value_name = "Q1,..,Q6", value_parser = run::parse_pose, allow_hyphen_values = true)]
         park: Option<[f64; 6]>,
-        /// The jaw gap of every command, m; 0 is closed. Default: the gap measured at the start
+        /// The position of one jaw in every command, m: half the gap between the jaws. Default: the
+        /// position measured at the start
         #[arg(long)]
         jaw: Option<f64>,
         /// rad/s: the peak joint speed of a trajectory
