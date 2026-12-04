@@ -535,8 +535,7 @@ fn prepare(o: &Options) -> Result<(Value, Vec<Segment>), Cut> {
     }
     for (flag, pose) in [("--home", o.home), ("--park", o.park)] {
         for (q, joint) in pose.iter().flatten().zip(&config.joints) {
-            let lo = joint.q_lo + plan::TRAJ_MARGIN_RAD;
-            let hi = joint.q_hi - plan::TRAJ_MARGIN_RAD;
+            let (lo, hi) = plan::inside(joint, plan::TRAJ_MARGIN_RAD);
             if !(lo..=hi).contains(q) {
                 return Err(refuse(format!(
                     "{flag}: {} at {q} is outside [{lo:.4}, {hi:.4}]",
