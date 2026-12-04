@@ -6,6 +6,7 @@ use maker_arm::{ArmConfig, HoldController, Session, SimArm};
 use maker_arm_cli::export::{self, ExportOptions};
 use maker_arm_cli::files::ServeOptions;
 use maker_arm_cli::ident::{self, IdentOptions};
+use maker_arm_cli::ripple::{self, RippleOptions};
 use maker_arm_transport::{BusLock, CanBackend};
 
 mod serve;
@@ -117,6 +118,25 @@ enum Command {
         /// The file to create
         #[arg(long)]
         out: PathBuf,
+    },
+    /// Fit the torque ripple lines from the slow sweeps of recorded runs and write the tracking
+    /// parameter file that carries them
+    Ripple {
+        /// Telemetry files (NAME.jsonl, with NAME.marks.json beside them) to fit
+        #[arg(long, required = true, num_args = 1..)]
+        logs: Vec<PathBuf>,
+        /// Telemetry files to judge the fit on; they are not fitted
+        #[arg(long, num_args = 1..)]
+        heldout: Vec<PathBuf>,
+        /// Tracking parameters (JSON) to add the lines to
+        #[arg(long)]
+        base: Option<PathBuf>,
+        /// The parameter file to create, for serve --params
+        #[arg(long)]
+        out: PathBuf,
+        /// The report file to create
+        #[arg(long)]
+        report: PathBuf,
     },
     /// Ask a running serve daemon to ramp the torque down over 2 s and disable the motors,
     /// after a typed RELEASE
@@ -336,6 +356,27 @@ fn main() -> Result<(), String> {
         }
         ident::samples(&logs, ident::parse_hold_steps(&hold_steps)?, &out)?;
         println!("{}", out.display());
+        return Ok(());
+    }
+    if let Command::Ripple {
+        logs,
+        heldout,
+        base,
+        out,
+        report,
+    } = cli.command
+    {
+        if cli.can.is_some() || cli.sim {
+            return Err("ripple takes neither --can nor --sim".into());
+        }
+        let o = RippleOptions {
+            logs,
+            heldout,
+            base,
+            out,
+            report,
+        };
+        println!("{}", ripple::run(&o)?);
         return Ok(());
     }
     match &cli.command {
@@ -598,6 +639,7 @@ fn main() -> Result<(), String> {
         | Command::Export { .. }
         | Command::Ident { .. }
         | Command::Samples { .. }
+        | Command::Ripple { .. }
         | Command::Release { .. }
         | Command::Enable { .. }
         | Command::Status { .. }
