@@ -73,9 +73,9 @@ python3 -m venv .venv && . .venv/bin/activate && pip install maturin pytest
 maturin develop && python -m pytest tests/ -v
 ```
 
-## ROS 2 daemon
+## Daemon
 
-`maker-arm-cli serve` is a resident daemon for ROS 2. It owns the CAN bus and the tracking loop. One command client sends targets over a Unix socket. The daemon holds the arm when that client stops.
+`maker-arm-cli serve` is a resident daemon. It owns the CAN bus and the tracking loop. One command client sends targets over a Unix socket: the ROS 2 driver of [maker_arm_ros2](https://github.com/youtalk/maker_arm_ros2), or `maker-arm-cli run` (see [Run a plan](#run-a-plan)). The daemon holds the arm when that client stops.
 
 Install it on Ubuntu 24.04. The apt Rust 1.85 is enough.
 
