@@ -29,7 +29,9 @@ agree byte for byte. See [NOTICE](NOTICE) for the attribution details.
   continuity-constrained paths), exposed to Python as `maker_arm_rs.Kinematics`.
 - `crates/maker-arm-cli`: `scan`, `doctor`, `zero`, and `hold` (typed-RELEASE
   safety gate, then a 2 s torque ramp before the disable), against
-  `--can <iface>` or `--sim`. No command clears a motor fault. To clear one,
+  `--can <iface>` or `--sim`. It also has the `serve` daemon and the commands
+  that read recorded runs (`ident`, `samples`, `ripple`, `friction`, `read`,
+  `judge`), both described below. No command clears a motor fault. To clear one,
   fix the cause, then press and release the emergency stop, or run the vendor
   `maker-arm scan --clear-faults`.
 
@@ -141,6 +143,123 @@ Hold rules:
 - While the daemon runs, `scan`, `doctor`, `zero`, `hold` and the Python binding refuse to open the same interface. Each one names the bus lock `maker-arm-bus-<interface>`.
 - On `sim` or `vcan`, the daemon ends with its command client. Pass `--persist` to keep it running. A release in flight ends first.
 - The daemon clamps each arm joint of a command into its limits, as the control loop does, and Activate takes the measured pose clamped the same way. A clamped command more than 0.05 rad from the last target is refused. Each accepted command that the clamp changed adds one to `clamped` in `status`. Thus the first command at the measured pose is accepted, also for a joint that rests outside its limit. After a refusal the daemon holds until the client sends Deactivate and then Activate.
+
+## Identify and tune from recorded runs
+
+Six commands read recorded runs. They open no bus and need no arm. With them you identify the dynamics model of your arm, fit two corrections of the tracking controller, and read how well the arm tracks.
+
+A run is two files in one directory:
+
+- `NAME.jsonl`: the telemetry that `maker-arm-cli serve --telemetry NAME.jsonl` records. It holds every tick of the control loop and of the tracking controller.
+- `NAME.marks.json`: the marks that the run client writes. A mark is one segment of the plan, with its start and its end in unix nanoseconds.
+
+A command takes the path of the telemetry file and finds the marks file beside it. This repository has no run client yet. The runs so far come from the scripts of maker-arm-lab, which play a plan through ROS 2.
+
+The marks file has this layout:
+
+```json
+{
+  "schema": "maker-arm-lab/daemon-marks/1",
+  "profile": {},
+  "segments": [
+    {"kind": "traj", "label": "exc_00.npz", "start_unix_ns": 1796265118276570099, "end_unix_ns": 1796265119328412527}
+  ],
+  "records": {},
+  "cut": null
+}
+```
+
+The kind of a segment is `hold`, `traj`, `prompt` or `approach`. The commands select segments by the start of the label:
+
+- `exc_`: an excitation trajectory.
+- `static_`: a held pose.
+- `slow_`: a sweep of one joint at constant speed, out and back.
+
+If `profile` is not empty, it must equal the profile in the header of the telemetry file. A command never overwrites an output file.
+
+### Identify the model
+
+```sh
+maker-arm-cli ident --urdf ARM.urdf --logs FIT_0.jsonl FIT_1.jsonl --heldout HELD_0.jsonl \
+    --hold-steps none --out IDENT.json --report REPORT.json
+maker-arm-cli export --ident IDENT.json --urdf ARM.urdf --out MODEL
+```
+
+`ident` fits the rigid-body parameters of the six links. Per joint it also fits the Coulomb friction, the viscous friction and the armature (the inertia of the rotor, seen at the joint). The fit is a ridge least squares toward the bodies of the URDF. It reads only the free-motion ticks of `--logs`: the controller's gate is open, the command is not clamped, and the tick is outside every prompt.
+
+`--heldout` names runs that the fit does not read. On their `exc_` and `static_` segments `ident` compares the identified model with the URDF model. If the torque error of the identified model is lower on every joint, in both groups, the model passes. The report holds the verdict as `pass`. `ident` writes the model for a false verdict too.
+
+`--hold-steps` says how the motor runs its PD law through one held command: `none` reads each sample as it is, `0` models a continuous law, and `N` models N steps. It has no default.
+
+`samples` writes the ticks that `ident` reads, one JSON object per line, with the flags of the free-motion rule:
+
+```sh
+maker-arm-cli samples --logs RUN.jsonl --hold-steps none --out SAMPLES.jsonl
+```
+
+### Fit the torque ripple lines
+
+A motor has a torque ripple that repeats with the joint angle. The tracking controller can feed lines forward against it (`ripple` in the parameter file). `ripple` fits those lines from `slow_` sweeps at 0.06 rad/s or slower:
+
+```sh
+maker-arm-cli ripple --logs SWEEPS.jsonl --base PARAMS.json --out PARAMS_RIPPLE.json --report REPORT.json
+```
+
+`--out` holds the parameters of `--base` plus the lines. Give it to `serve --params`. The lines change after a motor power-up, so fit them again from a run of the same power-up.
+
+### Fit the low-speed friction
+
+The identification reads fast excitations, so its friction law is too low under about 0.25 rad/s. `friction` fits the two values of the law that act there, `static` and `stribeck_v`, from `slow_` sweeps:
+
+```sh
+maker-arm-cli friction --logs SWEEPS.jsonl --dynamics MODEL --out MODEL_FRICTION
+```
+
+`--dynamics` is the model that the runs used. `--out` is that model with the fitted law. Give it to `serve --dynamics`.
+
+### Read the tracking metrics
+
+```sh
+maker-arm-cli read --urdf ARM.urdf --tip-offset 0,0,-0.03 --logs RUN_A.jsonl RUN_B.jsonl --out READ.json
+```
+
+`read` pools the runs into one set and gives these metrics, per joint and at the tip:
+
+- `tracking_rms`: the error while the arm moves.
+- `stop_sway`: the sway in the half second after a stop.
+- `hold_jitter` and `hold_drift`: the scatter and the drift of a held pose.
+- `free_residual_rms`: the residual of the controller's observer in free motion.
+- `slow_pulse`: the position error at the ripple lines on a `slow_` sweep.
+- `yield_free_mm`, `yield_push_mm`, `drag_free` and `drag_push`: how far the reference yields and how much torque resists, in free motion and in a `prompt` segment.
+
+The tip is the `grasp_center` frame of the URDF. `--tip-offset` moves the point in that frame, in meters.
+
+### Judge a correction
+
+`judge` says whether one correction of the controller made the arm better. It compares three sets of the reference arm with two sets of the arm with the correction. All five sets come from one session, in the order reference, correction, reference, correction, reference.
+
+```sh
+maker-arm-cli judge --reference R1.json R2.json R3.json --layer L1.json L2.json \
+    --aim slow_tracking --targets TARGETS.json --out VERDICT.json
+```
+
+Each input is the output of `read` for one set. The value of an arm is the mean over its sets. The tolerance of a metric is the larger of two values: the range over the three reference sets, and a fixed share of the reference value. For an adopted correction, all of these hold:
+
+- It is better than the tolerance on its aim (`--aim`: `slow_pulse`, `slow_tracking` or `free_residual_rms`).
+- It is not worse than the tolerance on the tip tracking, the stop sway, the pulse and the slow tracking.
+- It meets every target of `TARGETS.json` on the mean.
+- Both yield bars of `TARGETS.json` hold in every set.
+
+`TARGETS.json` holds the targets by metric name, in the unit of `read`, and the two bars in millimeters:
+
+```json
+{
+  "targets": {"slow_pulse": 0.0045, "stop_sway": 0.001, "hold_jitter": 0.0003, "free_residual_rms": 0.26},
+  "bars": {"yield_free_max_mm": 0.5, "yield_push_min_mm": 2.0}
+}
+```
+
+`--no-push` leaves the push bar out for a session in which nobody pushed the arm. `--session` names the reads of other sets of the same session, so that the order and the pauses are checked over all of them.
 
 ## Quick start
 
