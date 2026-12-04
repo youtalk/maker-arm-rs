@@ -5,6 +5,7 @@ use clap::{error::ErrorKind, CommandFactory, Parser, Subcommand};
 use maker_arm::{ArmConfig, HoldController, Session, SimArm};
 use maker_arm_cli::export::{self, ExportOptions};
 use maker_arm_cli::files::ServeOptions;
+use maker_arm_cli::fixed_set;
 use maker_arm_cli::friction;
 use maker_arm_cli::ident::{self, IdentOptions};
 use maker_arm_cli::judge;
@@ -135,6 +136,18 @@ enum Command {
         /// The dynamics file to create
         #[arg(long)]
         out: PathBuf,
+    },
+    /// Write the two plans of the fixed trajectory set (the A/B plans) and their trajectory files
+    FixedSet {
+        /// The profile JSON: every trajectory is checked against it
+        #[arg(long)]
+        profile: PathBuf,
+        /// The work pose, six joint angles in rad "q1,..,q6": every move is about it
+        #[arg(long, value_name = "Q1,..,Q6", allow_hyphen_values = true)]
+        pose: String,
+        /// The directory to write plan_a.json, plan_b.json and the .npz files into
+        #[arg(long)]
+        out_dir: PathBuf,
     },
     /// Fit the torque ripple lines from the slow sweeps of recorded runs and write the tracking
     /// parameter file that carries them
@@ -523,6 +536,23 @@ fn main() -> Result<(), String> {
         );
         return Ok(());
     }
+    if let Command::FixedSet {
+        profile,
+        pose,
+        out_dir,
+    } = cli.command
+    {
+        if cli.can.is_some() || cli.sim {
+            return Err("fixed-set takes neither --can nor --sim".into());
+        }
+        let o = fixed_set::Options {
+            profile,
+            pose: fixed_set::parse_pose(&pose)?,
+            out_dir,
+        };
+        println!("{}", fixed_set::run(&o)?);
+        return Ok(());
+    }
     if let Command::Ripple {
         logs,
         heldout,
@@ -850,6 +880,7 @@ fn main() -> Result<(), String> {
         | Command::Ident { .. }
         | Command::Samples { .. }
         | Command::Friction { .. }
+        | Command::FixedSet { .. }
         | Command::Ripple { .. }
         | Command::Read { .. }
         | Command::Judge { .. }
