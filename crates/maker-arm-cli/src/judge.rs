@@ -9,6 +9,10 @@
 //! reference value. The layer is adopted when it is `better` on the aim, not `worse` on every
 //! guard, within every target on the mean of its sets, and within the yield bars in every set.
 //! A missing value fails its check.
+//!
+//! `--short` is the check of a change that must leave the arm the same, for example another way
+//! to play a plan. It takes two reference sets and one set with the change, in the order
+//! reference, change, reference, and it reads no aim. Every other step is the same.
 
 use crate::ripple::write_new;
 use crate::sweep::SLOW_PREFIX;
@@ -29,6 +33,9 @@ const SHARES: [(&str, f64); 5] = [
 ];
 const GUARDS: [&str; 4] = ["tracking_rms", "stop_sway", "slow_pulse", "slow_tracking"];
 const ORDER: [&str; 5] = ["reference", "layer", "reference", "layer", "reference"];
+/// The sets of each arm: reference, then layer. The short form runs the first three of `ORDER`.
+const FULL: (usize, usize) = (3, 2);
+const SHORT: (usize, usize) = (2, 1);
 /// s: the longest pause between two runs of the session (`MAX_PAUSE_S`).
 const MAX_PAUSE_S: f64 = 3600.0;
 
@@ -39,7 +46,11 @@ type Targets = Vec<(String, f64)>;
 pub struct Options {
     pub reference: Vec<PathBuf>,
     pub layer: Vec<PathBuf>,
-    pub aim: String,
+    /// `None` in the short form.
+    pub aim: Option<String>,
+    pub short: bool,
+    /// Tolerance shares that replace those of `SHARES`, by metric.
+    pub shares: Vec<(String, f64)>,
     pub session: Vec<PathBuf>,
     pub no_push: bool,
     pub targets: PathBuf,
@@ -196,7 +207,10 @@ fn labels_of(read: &Value) -> Vec<String> {
 
 /// The order of the reference and layer sets by start time and the largest pause between two
 /// runs of the session, `other` sets included.
-fn session(sets: &[(&'static str, &Value)]) -> Result<(Vec<&'static str>, f64), String> {
+fn session(
+    sets: &[(&'static str, &Value)],
+    expected: &[&str],
+) -> Result<(Vec<&'static str>, f64), String> {
     let first = labels_of(sets[0].1);
     if sets.iter().any(|(_, r)| labels_of(r) != first) {
         return Err(fail(
@@ -222,10 +236,10 @@ fn session(sets: &[(&'static str, &Value)]) -> Result<(Vec<&'static str>, f64), 
         .map(|t| t.1)
         .filter(|&a| a != "other")
         .collect();
-    if order != ORDER {
+    if order != expected {
         return Err(fail(
             "session",
-            format!("the sets ran in the order {order:?}, not {ORDER:?}"),
+            format!("the sets ran in the order {order:?}, not {expected:?}"),
         ));
     }
     let mut runs: Vec<(f64, f64)> = timed.into_iter().flat_map(|t| t.2).collect();
@@ -257,11 +271,27 @@ fn check(check: &str, metric: &str, value: Option<f64>, reference: Option<f64>, 
         "reason": reason})
 }
 
+/// `--share METRIC=VALUE`: a metric of `SHARES` and a share above 0 and at most 1.
+pub fn parse_share(text: &str) -> Result<(String, f64), String> {
+    let known = || SHARES.map(|s| s.0).join(", ");
+    let (metric, value) = text
+        .split_once('=')
+        .ok_or_else(|| format!("{text:?} is not METRIC=VALUE"))?;
+    if !SHARES.iter().any(|s| s.0 == metric) {
+        return Err(format!("{metric:?} is not one of {}", known()));
+    }
+    match value.parse::<f64>() {
+        Ok(v) if v > 0.0 && v <= 1.0 => Ok((metric.to_string(), v)),
+        _ => Err(format!("{value:?} is not a share above 0 and at most 1")),
+    }
+}
+
 /// `(sets, metrics, checks)` of the rule.
 fn judge(
+    shares: &[(&str, f64); 5],
     reference: &[Value],
     layer: &[Value],
-    aim: &str,
+    aim: Option<&str>,
     targets: &Targets,
     bars: [f64; 2],
     push: bool,
@@ -271,7 +301,7 @@ fn judge(
     let mut metrics = Map::new();
     let mut outcomes = BTreeMap::new();
     let mut values = BTreeMap::new();
-    for (i, (metric, share)) in SHARES.iter().enumerate() {
+    for (i, (metric, share)) in shares.iter().enumerate() {
         let col: Vec<Option<f64>> = ref_sets.iter().map(|s| s[i]).collect();
         let lay: Vec<Option<f64>> = layer_sets.iter().map(|s| s[i]).collect();
         let (r, v) = (mean(&col), mean(&lay));
@@ -300,8 +330,10 @@ fn judge(
         values.insert(*metric, (r, v));
     }
     let mut checks = Vec::new();
-    let (r, v) = values[aim];
-    checks.push(check("aim", aim, v, r, outcomes[aim] == Some("better")));
+    if let Some(aim) = aim {
+        let (r, v) = values[aim];
+        checks.push(check("aim", aim, v, r, outcomes[aim] == Some("better")));
+    }
     for metric in GUARDS {
         let (r, v) = values[metric];
         checks.push(check(
@@ -343,7 +375,7 @@ fn judge(
             worst.is_some_and(|v| v >= bars[1]),
         ));
     }
-    let names: Vec<&str> = SHARES.iter().map(|s| s.0).collect();
+    let names: Vec<&str> = shares.iter().map(|s| s.0).collect();
     let by_arm = |sets: &[Vec<Option<f64>>]| {
         let rows = sets.iter().map(|s| {
             names
@@ -380,10 +412,20 @@ pub fn run(o: &Options) -> Result<String, String> {
         load(&o.layer, "layer")?,
         load(&o.session, "session")?,
     );
-    if reference.len() != 3 || layer.len() != 2 {
+    let counts = if o.short { SHORT } else { FULL };
+    if (reference.len(), layer.len()) != counts {
         return Err(fail(
             "usage",
-            "need three reference sets and two layer sets",
+            format!(
+                "need {} reference sets and {} layer sets",
+                counts.0, counts.1
+            ),
+        ));
+    }
+    if o.short == o.aim.is_some() {
+        return Err(fail(
+            "usage",
+            "the short form reads no aim, and the full form needs one",
         ));
     }
     let all: Vec<(&'static str, &Value)> = reference
@@ -392,8 +434,22 @@ pub fn run(o: &Options) -> Result<String, String> {
         .chain(layer.iter().map(|r| ("layer", r)))
         .chain(others.iter().map(|r| ("other", r)))
         .collect();
-    let (order, largest_pause_s) = session(&all)?;
-    let (sets, metrics, checks) = judge(&reference, &layer, &o.aim, &targets, bars, !o.no_push);
+    let (order, largest_pause_s) = session(&all, &ORDER[..counts.0 + counts.1])?;
+    let mut shares = SHARES;
+    for (metric, value) in &o.shares {
+        if let Some(s) = shares.iter_mut().find(|s| s.0 == metric) {
+            s.1 = *value;
+        }
+    }
+    let (sets, metrics, checks) = judge(
+        &shares,
+        &reference,
+        &layer,
+        o.aim.as_deref(),
+        &targets,
+        bars,
+        !o.no_push,
+    );
     let adopted = checks.iter().all(|c| c["pass"] == true);
     let names = |paths: &[PathBuf]| {
         paths
@@ -401,7 +457,7 @@ pub fn run(o: &Options) -> Result<String, String> {
             .map(|p| p.display().to_string())
             .collect::<Vec<_>>()
     };
-    let body = json!({
+    let mut body = json!({
         "schema": OUT_SCHEMA,
         "maker_arm_cli": env!("CARGO_PKG_VERSION"),
         "inputs": {"reference": names(&o.reference), "layer": names(&o.layer),
@@ -416,6 +472,15 @@ pub fn run(o: &Options) -> Result<String, String> {
         "checks": checks,
         "adopted": adopted,
     });
+    if o.short {
+        body["form"] = json!("short");
+    }
+    if !o.shares.is_empty() {
+        body["shares"] = shares
+            .iter()
+            .map(|s| (s.0.to_string(), json!(s.1)))
+            .collect();
+    }
     if let Some(dir) = o.out.parent() {
         std::fs::create_dir_all(dir)
             .map_err(|e| fail("write", format!("{}: {e}", dir.display())))?;

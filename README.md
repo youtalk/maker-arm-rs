@@ -321,6 +321,15 @@ Each input is the output of `read` for one set. The value of an arm is the mean 
 - It meets every target of `TARGETS.json` on the mean.
 - Both yield bars of `TARGETS.json` hold in every set.
 
+`--short` checks a change that must leave the arm the same, for example another way to play a plan. It takes two reference sets and one set with the change, in the order reference, change, reference. It reads no aim, so `--aim` is not given. The other three conditions stay. One set gives a weaker verdict than two.
+
+`--share METRIC=VALUE` replaces the fixed share of one metric, for example `--share tracking_rms=0.06`. If the sets of your reference arm differ by more than the fixed share, give the share that you measured. The verdict file then lists the shares.
+
+```sh
+maker-arm-cli judge --short --reference R1.json R2.json --layer L1.json \
+    --targets TARGETS.json --out VERDICT.json
+```
+
 `TARGETS.json` holds the targets by metric name, in the unit of `read`, and the two bars in millimeters:
 
 ```json
