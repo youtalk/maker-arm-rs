@@ -134,7 +134,7 @@ fn same(a: &Value, b: &Value) -> bool {
     }
 }
 
-fn text(v: &Value) -> String {
+pub(crate) fn text(v: &Value) -> String {
     v.as_str().map_or_else(|| v.to_string(), str::to_string)
 }
 

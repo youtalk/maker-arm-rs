@@ -5,7 +5,7 @@
 
 use crate::files::{self, dynamics_from_json, profile_from_json};
 use maker_arm::dynamics;
-use maker_arm::kinematics::{Link, ARM_DOF};
+use maker_arm::kinematics::{Chain, Link, ARM_DOF};
 use maker_arm::ArmConfig;
 use roxmltree::{Document, Node};
 use serde_json::{json, Map, Value};
@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 // (maker-arm-lab); each comment names its source.
 
 /// `assets.urdf_prep.ARM_JOINT_NAMES`.
-const ARM_JOINT_NAMES: [&str; ARM_DOF] = [
+pub(crate) const ARM_JOINT_NAMES: [&str; ARM_DOF] = [
     "link_002_joint",
     "link_003_joint",
     "link_004_joint",
@@ -281,7 +281,7 @@ fn dynamics_spec(
     armature: Value,
     provenance: Value,
 ) -> Result<Value, String> {
-    let links: Vec<Value> = chain_links(doc)?
+    let links: Vec<Value> = chain_links(doc, &ARM_JOINT_NAMES)?
         .iter()
         .map(|(xyz, rpy, axis)| json!([xyz, rpy, axis]))
         .collect();
@@ -296,9 +296,10 @@ fn dynamics_spec(
     Ok(Value::Object(m))
 }
 
-/// `urdf_prep.chain_links` of the arm joints: (xyz, rpy, axis), the axis None for a fixed joint.
-fn chain_links(doc: &Document) -> Result<Vec<(Vec3, Vec3, Option<Vec3>)>, String> {
-    ARM_JOINT_NAMES
+/// `urdf_prep.chain_links` of the joints `names`: (xyz, rpy, axis), the axis None for a fixed
+/// joint.
+fn chain_links(doc: &Document, names: &[&str]) -> Result<Vec<(Vec3, Vec3, Option<Vec3>)>, String> {
+    names
         .iter()
         .map(|name| {
             let j = joint(doc, name)?;
@@ -321,7 +322,7 @@ pub(crate) fn urdf_arm(urdf: &Path) -> Result<(Vec<Link>, [dynamics::Body; ARM_D
     let at = |e: String| format!("{}: {e}", urdf.display());
     let doc = Document::parse(&text).map_err(|e| at(e.to_string()))?;
     check_chain(&doc).map_err(at)?;
-    let links = chain_links(&doc).map_err(at)?;
+    let links = chain_links(&doc, &ARM_JOINT_NAMES).map_err(at)?;
     let links = links.into_iter().map(|(x, r, a)| Link::new(x, r, a));
     let bodies: Vec<_> = urdf_bodies(&doc)
         .map_err(at)?
@@ -330,6 +331,25 @@ pub(crate) fn urdf_arm(urdf: &Path) -> Result<(Vec<Link>, [dynamics::Body; ARM_D
         .collect();
     let bodies = bodies.try_into().map_err(|_| at("not six bodies".into()))?;
     Ok((links.collect(), bodies))
+}
+
+/// `global_ik._CHAIN` of a URDF: the arm joints, then the fixed `grasp_center_joint`. Only
+/// `Chain::fk` reads it, so the joint box is open and the tool axes are zero.
+pub(crate) fn grasp_chain(urdf: &Path) -> Result<Chain, String> {
+    let text = read_text(urdf)?;
+    let at = |e: String| format!("{}: {e}", urdf.display());
+    let doc = Document::parse(&text).map_err(|e| at(e.to_string()))?;
+    check_chain(&doc).map_err(at)?;
+    let mut names = ARM_JOINT_NAMES.to_vec();
+    names.push("grasp_center_joint");
+    let links = chain_links(&doc, &names).map_err(at)?;
+    let links = links
+        .into_iter()
+        .map(|(x, r, a)| Link::new(x, r, a))
+        .collect();
+    let open = [f64::INFINITY; ARM_DOF];
+    Chain::new(MOUNT_RPY, links, open.map(|x| -x), open, [0.0; 3], [0.0; 3])
+        .map_err(|e| at(e.to_string()))
 }
 
 /// The arm joints must chain link_002 to link_007 and both jaws must hang on link_007, or the
