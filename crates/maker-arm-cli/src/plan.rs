@@ -6,7 +6,7 @@
 //! `{"prompt": "text", "record": "label"}`. A trajectory file holds `t`, `q` and `grip` at 200 Hz.
 
 use crate::sweep::gradient;
-use maker_arm::ArmConfig;
+use maker_arm::{ArmConfig, JointConfig};
 use npyz::{NpyFile, WriteOptions, WriterBuilder};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -29,6 +29,17 @@ pub const APPROACH_MIN_S: f64 = 1.0;
 pub const AT_START_RAD: f64 = 0.01;
 /// rad: a trajectory stays this far inside every joint's soft limits (`TRAJ_MARGIN_RAD`).
 pub const TRAJ_MARGIN_RAD: f64 = 0.1;
+/// rad: a value this far past the margin still passes. A pose printed with 7 decimals, as the
+/// SRDF `home` is, can land up to 5e-8 rad past it.
+const ROUNDING_RAD: f64 = 1e-6;
+
+/// The range of `joint` that stays `margin_rad` inside its soft limits, less the rounding.
+pub fn inside(joint: &JointConfig, margin_rad: f64) -> (f64, f64) {
+    (
+        joint.q_lo + margin_rad - ROUNDING_RAD,
+        joint.q_hi - margin_rad + ROUNDING_RAD,
+    )
+}
 /// rad/s, the ROS joint limit (`daemon_run.MAX_VELOCITY`).
 pub const MAX_VELOCITY: f64 = 2.0;
 /// rad/s^2, the ROS joint limit (`daemon_run.MAX_ACCELERATION`).
@@ -148,7 +159,7 @@ pub fn check_traj(traj: &Traj, config: &ArmConfig, margin_rad: f64) -> Result<()
         return Err(format!("t must run at {CONTROL_HZ:.0} Hz from 0"));
     }
     for (j, joint) in config.joints.iter().enumerate() {
-        let (lo, hi) = (joint.q_lo + margin_rad, joint.q_hi - margin_rad);
+        let (lo, hi) = inside(joint, margin_rad);
         if let Some(k) = rows.iter().position(|r| r[j] < lo || r[j] > hi) {
             return Err(format!(
                 "{} at t = {:.3} s is {:.4} rad, outside [{lo:.4}, {hi:.4}] (the soft limits \
@@ -378,6 +389,21 @@ mod tests {
         }
         let e = err(check_traj(&t, &c, TRAJ_MARGIN_RAD));
         assert!(e.starts_with("j2 at t = 1.500 s"), "{e}");
+    }
+
+    #[test]
+    fn check_traj_passes_a_value_printed_on_the_edge_of_the_margin() {
+        // The SRDF `home` prints j2 with 7 decimals, 3.6e-8 rad past the edge.
+        let c = ArmConfig::maker_arm_v1();
+        let mut t = flat(&c, 10);
+        for q in &mut t.q {
+            q[1] = c.joints[1].q_hi - TRAJ_MARGIN_RAD + 4e-8;
+        }
+        check_traj(&t, &c, TRAJ_MARGIN_RAD).unwrap();
+        for q in &mut t.q {
+            q[1] += 1e-5;
+        }
+        assert!(err(check_traj(&t, &c, TRAJ_MARGIN_RAD)).starts_with("j2 at t = 0.000 s"));
     }
 
     #[test]
