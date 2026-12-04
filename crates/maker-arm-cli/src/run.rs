@@ -5,7 +5,9 @@
 //!
 //! The run never enables and never releases. From Activate on, it sends one Command every
 //! 10 ms on a monotonic schedule and reads the reply to each. The seventh value of every
-//! command is `--jaw`, or the jaw gap measured at Activate when no `--jaw` is given. The run stops on a daemon fault, a refused row, a hot motor, a lost
+//! command is `--jaw`, or the jaw position measured at Activate when no `--jaw` is given. It is
+//! the position of one jaw in m, half the gap between the jaws, as the daemon reports it. The
+//! run stops on a daemon fault, a refused row, a hot motor, a lost
 //! daemon, the end of the input at a prompt and a signal. On every path after Activate it
 //! sends Deactivate, so the daemon holds the last row.
 
@@ -49,7 +51,8 @@ pub struct Options {
     pub socket: Option<PathBuf>,
     pub home: Option<Row6>,
     pub park: Option<Row6>,
-    /// m, the seventh value of every command. None keeps the jaw gap measured at Activate.
+    /// m, the seventh value of every command: the position of one jaw, half the gap. None keeps
+    /// the position measured at Activate.
     pub jaw: Option<f64>,
     pub v_max: f64,
     pub a_max: f64,
