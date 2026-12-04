@@ -248,7 +248,7 @@ enum Command {
         out: PathBuf,
     },
     /// Judge one correction layer by the pre-registered A/B rule, from the motion reads of five
-    /// sets, and write the verdict
+    /// sets (three with --short), and write the verdict
     Judge {
         /// Motion reads of the three sets of the reference arm (two with --short)
         #[arg(long, required = true, num_args = 2..=3)]
@@ -364,8 +364,8 @@ enum Command {
         #[arg(long)]
         yes: bool,
     },
-    /// Own the arm as a daemon for ROS 2: track a client's targets over a Unix socket, and
-    /// hold when the client stops
+    /// Own the arm as a daemon: track the targets of one client (the ROS 2 driver or `run`) over
+    /// a Unix socket, and hold when the client stops
     Serve {
         /// can0, vcan0 or sim
         #[arg(long)]

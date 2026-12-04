@@ -1,5 +1,5 @@
 //! `maker-arm-cli judge`: the verdict of one correction layer under the pre-registered A/B rule,
-//! from the motion reads of five sets. The code is the port of the lab's
+//! from the motion reads of five sets, or three with `--short`. The code is the port of the lab's
 //! `scripts/real_layer_read.py`, constant for constant.
 //!
 //! A set is one run A and one run B. The session holds three sets of the reference arm and two of
