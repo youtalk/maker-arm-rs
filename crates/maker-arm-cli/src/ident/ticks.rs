@@ -215,7 +215,9 @@ pub(super) fn load_free_motion(
 
 /// `maker-arm-cli samples`: every tick of `logs` in file order, one JSON object per line, with
 /// what `free_motion_ticks(path, columns=("temp",))` and `free_motion_rows` return for it. A
-/// non-finite number is null.
+/// non-finite number is null. The first line is a header: the hold model and the logs, because
+/// a row does not say which hold model made its `hold`. A tick's `segment` is the last segment
+/// that holds it, as the lab's training reads segments.
 pub fn samples(logs: &[PathBuf], hold_steps: Option<u32>, out: &Path) -> Result<(), String> {
     if out.exists() {
         return Err(format!(
@@ -229,6 +231,13 @@ pub fn samples(logs: &[PathBuf], hold_steps: Option<u32>, out: &Path) -> Result<
         .collect::<Result<Vec<_>, _>>()?;
     let at = |e: std::io::Error| format!("{}: {e}", out.display());
     let mut w = std::io::BufWriter::new(write_new(out)?);
+    let header = json!({"header": {
+        "hold_steps": hold_steps,
+        "logs": logs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+        "maker_arm_cli": env!("CARGO_PKG_VERSION"),
+    }});
+    serde_json::to_writer(&mut w, &header).map_err(|e| e.to_string())?;
+    w.write_all(b"\n").map_err(at)?;
     for log in &runs {
         let k = free_motion_ticks(log, None);
         let rows = free_motion_rows(&k, hold_steps);
@@ -249,7 +258,7 @@ pub fn samples(logs: &[PathBuf], hold_steps: Option<u32>, out: &Path) -> Result<
                 "free": k.free[i],
                 "valid": k.valid[i],
                 "regular": k.regular.get(i).copied().unwrap_or(false),
-                "segment": log.segments.iter().position(|s| s.start_t <= t && t <= s.end_t),
+                "segment": log.segments.iter().rposition(|s| s.start_t <= t && t <= s.end_t),
                 "hold": hold,
                 "use": rows.used.get(i).copied().unwrap_or(false),
             });

@@ -268,6 +268,8 @@ maker-arm-cli export --ident IDENT.json --urdf ARM.urdf --out MODEL
 maker-arm-cli samples --logs RUN.jsonl --hold-steps none --out SAMPLES.jsonl
 ```
 
+The first line is a header with the hold model and the logs: `{"header": {"hold_steps": ..., "logs": [...], "maker_arm_cli": ...}}`. A row's `segment` is the last segment of the marks that holds the tick, or null.
+
 ### Fit the torque ripple lines
 
 A motor has a torque ripple that repeats with the joint angle. The tracking controller can feed lines forward against it (`ripple` in the parameter file). `ripple` fits those lines from `slow_` sweeps at 0.06 rad/s or slower:
