@@ -376,6 +376,32 @@ fn samples_writes_every_tick_and_never_overwrites() {
 }
 
 #[test]
+fn samples_refuses_two_logs_with_one_name() {
+    // A row names its run by the file stem: two runs of one name would read as one.
+    let dir = scratch_dir();
+    for sub in ["a", "b"] {
+        std::fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    let a = write_run(&dir.join("a"), "r", 100, 100, &[]);
+    let b = write_run(&dir.join("b"), "r", 100, 100, &[]);
+    let out = dir.join("samples.jsonl");
+    let args: [&dyn AsRef<std::ffi::OsStr>; 8] = [
+        &"samples",
+        &"--logs",
+        &a,
+        &b,
+        &"--hold-steps",
+        &"0",
+        &"--out",
+        &out,
+    ];
+    let o = cli(&args);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("two logs named r"));
+    assert!(!out.exists());
+}
+
+#[test]
 fn samples_names_the_last_segment_that_holds_a_tick() {
     let dir = scratch_dir();
     // Ticks 100 to 120 lie in both segments.

@@ -229,6 +229,15 @@ pub fn samples(logs: &[PathBuf], hold_steps: Option<u32>, out: &Path) -> Result<
         .iter()
         .map(|p| runlog::read(p))
         .collect::<Result<Vec<_>, _>>()?;
+    // A row names its run by the file stem, so two runs of one name would read as one.
+    for (i, log) in runs.iter().enumerate() {
+        if runs[..i].iter().any(|r| r.name == log.name) {
+            return Err(format!(
+                "two logs named {}: a samples row names its run by the file stem",
+                log.name
+            ));
+        }
+    }
     let at = |e: std::io::Error| format!("{}: {e}", out.display());
     let mut w = std::io::BufWriter::new(write_new(out)?);
     let header = json!({"header": {
