@@ -16,16 +16,20 @@
 //! 2026-12-17). About 0.1 s after the last frame on the bus, a motor drops
 //! its torque: the arm falls, and the vendor's "joints 1 to 6 keep holding
 //! their last command" does not hold there. The motor keeps its enable and
-//! its command, and a later frame revives it for as long as frames keep
-//! coming. One clearing state read threw the wrist joint 0.33 rad back to
-//! the dead program's target in 0.2 s, at the torque of the old gains. The
-//! recordings fit best if any frame on the bus does this, also one for
-//! another motor: 1.7 s into a connect whose frames after the first 20 ms
-//! were parameter reads 120 ms apart, most of them for other motors, the
-//! wrist was in the air again, and the arm moved in jerks. A control frame
-//! replaces the command: three joints that got a zero-gain frame gave no
-//! torque through every later read. So the probe sends every motor a
-//! zero-gain frame within the first milliseconds, before anything slow.
+//! its command, and its next frame revives it. One clearing state read
+//! threw the wrist joint 0.33 rad back to the dead program's target in
+//! 0.2 s, at the torque of the old gains, and during a connect that read
+//! every motor once and then sent parameter reads 120 ms apart, the arm
+//! moved in jerks. A frame for another motor did not wake a motor: under
+//! this probe two joints were still at rest at their first reading, 4 to
+//! 9 ms after the first frame on the bus and 1 ms after their own fault
+//! query, with a torque of up to 1.8 N m that was still rising. A control
+//! frame replaces the command: joints that got a zero-gain frame gave no
+//! torque through every later read. So the probe sends each motor its
+//! zero-gain frame right after its state read, about 1.5 ms after its
+//! first frame, and every motor before anything slow. On that arm, a
+//! `hold` after a killed `hold` then moved the wrist joint 0.004 rad, with
+//! the dead program's target 0.39 rad away.
 //! A program that holds a legacy arm therefore sends all the time, and a
 //! silent bus means that none holds it: that is what the listening tells.
 //! Firmware that reports mode keeps holding without traffic, and there
@@ -538,13 +542,14 @@ impl Session {
         heard?.map_or(Ok(()), |id| Err(SessionError::BusBusy { id }))
     }
 
-    /// Probes every motor in order. On legacy firmware the first frame on
-    /// the bus may revive every command a dead program left, so once a
-    /// motor has answered, the sweep goes on to the last motor whatever a
-    /// motor reports, and the first error comes back after it: every motor
-    /// that answers is on a zero-gain command within the first
-    /// milliseconds. While no motor has answered, the first error ends the
-    /// sweep, as on an unpowered arm. A transport error always ends it.
+    /// Probes every motor in order. On legacy firmware a motor that is
+    /// not probed keeps the command a dead program left, and whatever
+    /// talks to it next revives that command. So once a motor has
+    /// answered, the sweep goes on to the last motor whatever a motor
+    /// reports, and the first error comes back after it: every motor that
+    /// answers is on a zero-gain command by then. While no motor has
+    /// answered, the first error ends the sweep, as on an unpowered arm. A
+    /// transport error always ends it.
     fn probe_all(&mut self) -> Result<(), SessionError> {
         let motor_ids: Vec<u8> = self.config.joints.iter().map(|j| j.motor_id).collect();
         let (mut answered, mut first_err) = (false, None);

@@ -633,8 +633,9 @@ fn fallen_legacy_arm(c: &ArmConfig) -> (SimArm, Vec<(u8, f64)>) {
 
 #[test]
 fn scan_doctor_and_watch_do_not_revive_the_command_a_dead_program_left() {
-    // Any frame on the bus revives the old commands, and legacy firmware never answers the
-    // parameter reads: every motor is on a zero-gain frame before the first of them.
+    // On the simulator any frame on the bus revives the old commands, and legacy firmware
+    // never answers the parameter reads: every motor is on a zero-gain frame before the first
+    // of them.
     let c = ArmConfig::maker_arm_v1();
     let still = |sim: &SimArm, fallen: &[(u8, f64)]| {
         for &(m, pos) in fallen {

@@ -100,7 +100,7 @@ pub fn listen(backend: &mut dyn CanBackend) -> Result<(), String> {
 /// The session's probe order: a non-clearing fault query, then the clearing state read only
 /// after a clean answer, so a reported fault is never erased, then a zero-gain frame at the
 /// measured pose unless the motor reports run mode or calibration. On legacy firmware a motor
-/// keeps the command of a program that died, and any frame on the bus revives it
+/// keeps the command of a program that died, and its next frame revives it
 /// (`maker_arm::session`): the zero-gain frame replaces that command and produces no torque.
 /// A motor in run mode gets none, since another program may hold the arm through it.
 /// `None` when the motor does not answer the fault query.

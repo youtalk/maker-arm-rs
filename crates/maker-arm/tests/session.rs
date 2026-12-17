@@ -433,8 +433,8 @@ fn the_probe_leaves_every_motor_on_a_zero_gain_command() {
 fn connect_does_not_revive_the_command_a_dead_program_left() {
     // Legacy firmware: a program held the arm and was killed. The motors
     // dropped their torque, the arm fell, and each motor still has its old
-    // command. Any frame on the bus revives it, so every motor must get a
-    // zero-gain frame before the slow parameter reads.
+    // command. On the simulator any frame on the bus revives it, so every
+    // motor must get a zero-gain frame before the slow parameter reads.
     let c = ArmConfig::maker_arm_v1();
     let mut sim = SimArm::new(&c);
     sim.set_params_supported(false);

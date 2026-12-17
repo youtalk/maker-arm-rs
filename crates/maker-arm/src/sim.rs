@@ -12,15 +12,16 @@
 //! Legacy firmware and a silent host (`host_silence`), as recorded on a v1
 //! arm on 2026-12-17: about 0.1 s after the last frame on the bus, an
 //! enabled motor drops its torque, but it keeps its enable and its last
-//! command. The next frame on the bus revives that command: the wrist
-//! joint was back on a dead process's target within 0.2 s of one clearing
-//! state read, 0.05 rad of it in the first 22 ms. Here a frame to any id
-//! does it, the reading the recordings fit best and the harder one to
-//! satisfy. A control frame replaces the command, so a zero-gain frame
-//! ends the revival. The simulator has no clock, so it counts the host's
-//! frames: one that is answered takes about a millisecond, and one that is
-//! not costs the host its reply timeout. A motor still on its old command
-//! `REVIVAL_MS` after the frame that revived it jumps to the old target.
+//! command. Its next frame revives that command: the wrist joint was back
+//! on a dead process's target within 0.2 s of one clearing state read,
+//! 0.05 rad of it in the first 22 ms. On the arm a frame for another motor
+//! did not wake a motor. Here a frame to any id does, the harder case for
+//! a probe to satisfy. A control frame replaces the command, so a
+//! zero-gain frame ends the revival. The simulator has no clock, so it
+//! counts the host's frames: one that is answered takes about a
+//! millisecond, and one that is not costs the host its reply timeout. A
+//! motor still on its old command `REVIVAL_MS` after the frame that
+//! revived it jumps to the old target.
 
 use crate::config::ArmConfig;
 use maker_arm_protocol::{self as p, mit};
