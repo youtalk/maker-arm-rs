@@ -11,16 +11,20 @@ Apache License, Version 2.0.
 The following files are derived from that project and have been modified:
 
   crates/maker-arm-protocol/src/lib.rs
-      Ported from maker_arm/protocol.py at commit 0245316: the per-model
-      mapping ranges. Rewritten in Rust with different types and APIs.
+      Ported from maker_arm/protocol.py at commit a8adf2c (first ported at
+      0245316): the per-model mapping ranges, RS10P included. Rewritten in
+      Rust with different types and APIs.
 
   crates/maker-arm-protocol/src/mit.rs
-      Ported from maker_arm/protocol.py at commit 0245316 (the MIT wire
-      protocol). Rewritten in Rust with different types and APIs.
+      Ported from maker_arm/protocol.py at commit a8adf2c (first ported at
+      0245316): the MIT wire protocol, with the set-ID command and the
+      parameter reply on the host ID. Rewritten in Rust with different
+      types and APIs.
 
   crates/maker-arm-protocol/tests/mit_vectors.rs
       Control and parameter frame vectors generated with the vendor SDK
-      at commit 0245316.
+      at commit 0245316, and the RS10P, set-ID and host-ID parameter reply
+      vectors at commit a8adf2c.
 
   bindings/maker-arm-py/tests/test_bindings.py
       Asserts the same golden values through the Python bindings.

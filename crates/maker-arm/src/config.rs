@@ -1,9 +1,11 @@
 //! Arm configuration. The `maker_arm_v1` profile is the vendor's
-//! `maker_arm_v1.yaml` (makermods-robotics/maker-arm-sdk @ 0245316): joint
-//! limits, gains, rates and the gripper rules. The limits are in the vendor
-//! zero: folded against the base, gripper fully closed. Torque caps and the
-//! over-temperature hold threshold are OUR additions. The vendor loop sends
-//! tau_ff = 0 and has no torque caps. `tau_max` covers the vendor gravity caps.
+//! `maker_arm_v1.yaml` (makermods-robotics/maker-arm-sdk @ a8adf2c): joint
+//! limits, gains, rates and the gripper rules. `maker_arm_pro` is its
+//! `maker_arm_pro.yaml`, the same arm with RS10P motors on J2/J3. The limits
+//! are in the vendor zero: folded against the base, gripper fully closed.
+//! Torque caps and the over-temperature hold threshold are OUR additions.
+//! `tau_max` covers the vendor's per-joint cap on its gravity feed-forward
+//! (`gravity_limit_nm`).
 //!
 //! Joint-coordinate contract: joint coordinates are the vendor URDF's
 //! (`urdf/maker_arm/robot.urdf`), ordered `link_002_joint`..`link_007_joint`
@@ -12,12 +14,13 @@
 //! values. The default calibration (direction -1 on J5, offset 0) turns them
 //! into URDF coordinates, and `maker-arm-cli export --calibration` applies it.
 
-use maker_arm_protocol::{MotorParams, RS00, RS02};
+use maker_arm_protocol::{MotorParams, RS00, RS02, RS10P};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MotorModel {
     Rs00,
     Rs02,
+    Rs10p,
 }
 
 impl MotorModel {
@@ -25,6 +28,7 @@ impl MotorModel {
         match self {
             MotorModel::Rs00 => &RS00,
             MotorModel::Rs02 => &RS02,
+            MotorModel::Rs10p => &RS10P,
         }
     }
 
@@ -32,11 +36,12 @@ impl MotorModel {
         match self {
             MotorModel::Rs00 => "RS00",
             MotorModel::Rs02 => "RS02",
+            MotorModel::Rs10p => "RS10P",
         }
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct JointConfig {
     pub motor_id: u8,
     pub name: &'static str,
@@ -80,7 +85,7 @@ pub struct GripperRules {
     pub enable_temperature_c: f64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ArmConfig {
     /// Index 0..=6 = J1..J6, gripper. Motor ids 1..=7.
     pub joints: Vec<JointConfig>,
@@ -235,6 +240,21 @@ impl ArmConfig {
         }
     }
 
+    /// The vendor's Maker Arm Pro: `maker_arm_v1` with RS10P motors (25:1,
+    /// ±42 Nm) on J2/J3 in place of the RS02. Limits, gains, rates and the
+    /// gripper are the v1 values, as in the vendor's YAML. So are the torque
+    /// caps: the wider motor range is no reason to press harder. Each RS10P
+    /// is about 80 g heavier than the RS02 (the vendor's note). A profile
+    /// holds no masses; a dynamics file identified on a v1 arm does not fit
+    /// a Pro.
+    pub fn maker_arm_pro() -> ArmConfig {
+        let mut c = ArmConfig::maker_arm_v1();
+        for j in &mut c.joints[1..3] {
+            j.model = MotorModel::Rs10p;
+        }
+        c
+    }
+
     pub fn joint_by_motor_id(&self, motor_id: u8) -> Option<&JointConfig> {
         self.joints.iter().find(|j| j.motor_id == motor_id)
     }
@@ -246,8 +266,9 @@ mod tests {
 
     #[test]
     fn v1_profile_matches_the_vendor_yaml() {
-        // maker_arm_v1.yaml at 0245316: (motor_id, model, lo_deg, hi_deg, kp, kd).
-        // This test asserts every joint, so a local edit of any value fails it.
+        // maker_arm_v1.yaml at a8adf2c, these values unchanged since 0245316:
+        // (motor_id, model, lo_deg, hi_deg, kp, kd). This test asserts every
+        // joint, so a local edit of any value fails it.
         let c = ArmConfig::maker_arm_v1();
         #[rustfmt::skip]
         let vendor: [(u8, MotorModel, f64, f64, f64, f64); 7] = [
@@ -291,24 +312,44 @@ mod tests {
         assert_eq!(c.host_id, 0xFD);
         assert_eq!(c.reply_wait_us, 3000);
         assert!(c.hold_on_fault);
+        // The vendor's `open_position_deg: -96.0` (new at a8adf2c) is the
+        // gripper's open limit, the end this crate opens toward.
+        assert_eq!(c.joints[6].q_lo, (-96.0f64).to_radians());
+    }
+
+    #[test]
+    fn pro_profile_matches_the_vendor_yaml() {
+        // maker_arm_pro.yaml at a8adf2c differs from maker_arm_v1.yaml only
+        // in the models of J2/J3.
+        let pro = ArmConfig::maker_arm_pro();
+        let models: Vec<MotorModel> = pro.joints.iter().map(|j| j.model).collect();
+        use MotorModel::{Rs00, Rs10p};
+        assert_eq!(models, [Rs00, Rs10p, Rs10p, Rs00, Rs00, Rs00, Rs00]);
+        let mut v1 = ArmConfig::maker_arm_v1();
+        v1.joints[1].model = Rs10p;
+        v1.joints[2].model = Rs10p;
+        assert_eq!(pro, v1);
     }
 
     #[test]
     fn torque_caps_cover_the_vendor_gravity_caps() {
-        // The vendor's LIMIT_NM for J1..J6. Our caps cover them and stay below the rating.
-        let c = ArmConfig::maker_arm_v1();
+        // The vendor's gravity_limit_nm for J1..J6, the same in both YAMLs
+        // at a8adf2c (gravity.py's LIMIT_NM at 0245316). Our caps cover
+        // them and stay below the rating.
         let vendor = [0.5, 15.0, 7.5, 2.0, 0.5, 0.5];
-        for (j, v) in c.joints.iter().zip(vendor) {
-            assert!(j.tau_max >= v, "{}: {} < {v}", j.name, j.tau_max);
-            assert!(j.tau_max <= j.model.params().t_max, "{}", j.name);
+        for c in [ArmConfig::maker_arm_v1(), ArmConfig::maker_arm_pro()] {
+            for (j, v) in c.joints.iter().zip(vendor) {
+                assert!(j.tau_max >= v, "{}: {} < {v}", j.name, j.tau_max);
+                assert!(j.tau_max <= j.model.params().t_max, "{}", j.name);
+            }
+            for j in &c.joints {
+                assert!(j.tau_max > 0.0);
+            }
+            assert_eq!(c.joints[1].tau_max, 15.0);
+            assert!(c.kp_max <= maker_arm_protocol::KP_MAX);
+            assert!(c.kd_max <= maker_arm_protocol::KD_MAX);
+            assert!(c.temp_hold_c > 0.0);
         }
-        for j in &c.joints {
-            assert!(j.tau_max > 0.0);
-        }
-        assert_eq!(c.joints[1].tau_max, 15.0);
-        assert!(c.kp_max <= maker_arm_protocol::KP_MAX);
-        assert!(c.kd_max <= maker_arm_protocol::KD_MAX);
-        assert!(c.temp_hold_c > 0.0);
     }
 
     #[test]

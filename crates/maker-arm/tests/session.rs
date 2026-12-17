@@ -110,6 +110,63 @@ fn connect_reads_run_mode_where_parameters_work() {
     }
 }
 
+#[test]
+fn host_id_param_replies_are_read_and_never_routed_to_a_motor() {
+    // The Maker Arm Pro's firmware answers parameter frames on the host id
+    // with no motor id. A RUN_MODE reply then starts with byte 5, which
+    // read before a8adf2c as a fault status from motor 5 (0x70: phase B and
+    // C overcurrent), and every RUN_MODE read timed out: no motor had
+    // parameter access, so the gripper watchdog was never armed.
+    let c = ArmConfig::maker_arm_v1();
+    let mut sim = SimArm::new(&c);
+    sim.set_param_replies_to_host(true);
+    let w = mit::encode_write_param(7, param_index::CAN_TIMEOUT, ParamValue::U32(4000));
+    sim.send(w.id, &w.data).unwrap();
+    sim.recv(Duration::ZERO).unwrap();
+    let mut s = Session::connect(Box::new(sim), c.clone()).expect("connect");
+    let st = s.arm_state();
+    assert!(st.motors.iter().all(|m| m.params));
+    assert!(st.motors.iter().all(|m| m.fault_word == 0), "{st:?}");
+    s.enable().expect("enable");
+    let sim = s.backend_as_sim().unwrap();
+    assert_eq!(sim.param_u32(7, param_index::CAN_TIMEOUT), Some(10000));
+    s.disable().expect("disable");
+    let sim = s.backend_as_sim().unwrap();
+    assert_eq!(sim.param_u32(7, param_index::CAN_TIMEOUT), Some(4000));
+    assert!(s.arm_state().motors.iter().all(|m| m.fault_word == 0));
+}
+
+#[test]
+fn host_id_run_mode_other_than_mit_is_refused() {
+    let c = ArmConfig::maker_arm_v1();
+    let mut sim = SimArm::new(&c);
+    sim.set_param_replies_to_host(true);
+    let w = mit::encode_write_param(4, param_index::RUN_MODE, ParamValue::U8(1));
+    sim.send(w.id, &w.data).unwrap();
+    sim.recv(Duration::ZERO).unwrap();
+    match Session::connect(Box::new(sim), c) {
+        Err(SessionError::RunMode {
+            motor_id: 4,
+            value: 1,
+        }) => {}
+        other => panic!("expected RunMode(4, 1), got {other:?}"),
+    }
+}
+
+#[test]
+fn the_pro_profile_connects_enables_and_holds() {
+    // RS10P on J2/J3: the simulator encodes with the 10P ranges, and the
+    // session must decode with them to land every joint where it is.
+    let c = ArmConfig::maker_arm_pro();
+    let mut s = Session::connect(Box::new(SimArm::new(&c)), c.clone()).expect("connect");
+    for (i, q) in s.positions().iter().enumerate() {
+        assert!((q - mid(&c, i)).abs() < 1e-3, "joint {i}");
+    }
+    s.enable().expect("enable");
+    assert_eq!(s.state(), SessionState::Enabled);
+    s.disable().expect("disable");
+}
+
 fn is_param_write(id: u32) -> bool {
     id & 0x780 == mit::PARAM_WRITE_ID
 }

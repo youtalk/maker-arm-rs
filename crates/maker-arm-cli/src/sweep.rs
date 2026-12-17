@@ -11,6 +11,8 @@ use nalgebra::DMatrix;
 /// The first ripple line, in cycles per rotor turn, as measured on the RS00 and the RS02
 /// (`RIPPLE_CPR` is this times the gear ratio).
 const ROTOR_CYCLES: f64 = 14.0;
+/// The models `ROTOR_CYCLES` was measured on. Another motor has its own line.
+const MEASURED: [&str; 2] = ["RS00", "RS02"];
 /// `RIPPLE_HARMONICS`: the lines as multiples of the first.
 pub const HARMONICS: [f64; 4] = [1.0, 2.0, 24.0 / 14.0, 48.0 / 14.0];
 /// Segment labels of a slow sweep start with this (`SLOW_PREFIX`).
@@ -45,6 +47,9 @@ pub fn cycles_per_turn<'a>(
         let m = m.as_deref().ok_or("no run")?;
         let ratio = maker_arm_protocol::gear_ratio(m)
             .ok_or_else(|| format!("j{}: unknown motor model {m}", j + 1))?;
+        if !MEASURED.contains(&m) {
+            return Err(format!("j{}: no ripple line was measured on {m}", j + 1));
+        }
         *c = ROTOR_CYCLES * ratio;
     }
     Ok(cpr)

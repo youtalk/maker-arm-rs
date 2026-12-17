@@ -2,7 +2,7 @@
 //! ranges here, and the frame codec in [`mit`]. Pure functions, zero I/O.
 //!
 //! Ported (with modifications) from maker-arm-sdk maker_arm/protocol.py at
-//! 0245316, Apache-2.0 - see the NOTICE file at the repository root.
+//! a8adf2c, Apache-2.0 - see the NOTICE file at the repository root.
 
 pub const P_MIN: f64 = -12.57; // rad (encoding range, not joint limits)
 pub const P_MAX: f64 = 12.57;
@@ -16,6 +16,10 @@ pub const KD_MIN: f64 = 0.0;
 pub const KD_MAX: f64 = 5.0; // protocol hard ceiling
 /// The id the motors reply on.
 pub const HOST_CAN_ID: u8 = 0xFD;
+/// The motor ids the MIT protocol addresses (the vendor's `ID_RANGE`): the
+/// parameter ids `0x300|id` and `0x400|id` hold 7 bits of id.
+pub const MOTOR_ID_MIN: u8 = 1;
+pub const MOTOR_ID_MAX: u8 = 127;
 
 pub mod mit;
 
@@ -62,10 +66,25 @@ pub const RS02: MotorParams = MotorParams {
     p_max: P_MAX,
 };
 
+/// RS10P (RobStride 10P): ±42 Nm / ±13 rad/s (25:1 reduction), from the
+/// RobStride RS10P user manual 260907 section 6. The Maker Arm Pro carries
+/// it on J2/J3 in place of the RS02. The vendor tested it at firmware
+/// 0.10.0.4, which sends parameter replies to the host id
+/// ([`mit::parse_host_param_reply`]).
+pub const RS10P: MotorParams = MotorParams {
+    t_min: -42.0,
+    t_max: 42.0,
+    v_min: -13.0,
+    v_max: 13.0,
+    p_min: P_MIN,
+    p_max: P_MAX,
+};
+
 pub fn motor_params(model: &str) -> Option<&'static MotorParams> {
     match model {
         "RS00" => Some(&RS00),
         "RS02" => Some(&RS02),
+        "RS10P" => Some(&RS10P),
         _ => None,
     }
 }
@@ -75,6 +94,7 @@ pub fn gear_ratio(model: &str) -> Option<f64> {
     match model {
         "RS00" => Some(10.0),
         "RS02" => Some(7.75),
+        "RS10P" => Some(25.0),
         _ => None,
     }
 }

@@ -48,15 +48,27 @@ pub struct ScanRow {
 fn ask<T>(
     backend: &mut dyn CanBackend,
     f: p::Frame,
-    (tries, timeout): (u32, Duration),
+    wait: (u32, Duration),
     params: &p::MotorParams,
     pick: impl Fn(mit::Parsed) -> Option<T>,
+) -> Result<Option<T>, TransportError> {
+    ask_raw(backend, f, wait, |id, data| {
+        mit::parse_frame(id, data, params).and_then(&pick)
+    })
+}
+
+/// `ask` with `pick` on the raw frame.
+fn ask_raw<T>(
+    backend: &mut dyn CanBackend,
+    f: p::Frame,
+    (tries, timeout): (u32, Duration),
+    pick: impl Fn(u32, &[u8; 8]) -> Option<T>,
 ) -> Result<Option<T>, TransportError> {
     for _ in 0..tries {
         while backend.recv(Duration::ZERO)?.is_some() {}
         let mut got = None;
         backend.send_and_wait(f.id, &f.data, timeout, &mut |id, data| {
-            got = mit::parse_frame(id, data, params).and_then(&pick);
+            got = pick(id, data);
             got.is_some()
         })?;
         if got.is_some() {
@@ -115,18 +127,16 @@ fn probe_one(
 }
 
 /// The MIT parameter read. `None` when no reply comes: the firmware has no parameter access.
+/// The reply comes on `0x300|id`, or on the host id with no motor id: one read is in flight at
+/// a time, so that reply is this motor's.
 fn read_param(
     backend: &mut dyn CanBackend,
     motor_id: u8,
     index: u16,
 ) -> Result<Option<[u8; 4]>, TransportError> {
     let f = mit::encode_read_param(motor_id, index);
-    // Parameter replies decode the same for every model.
-    ask(backend, f, PARAM, &p::RS00, |r| match r {
-        mit::Parsed::Param(r) if !r.write && r.motor_id == motor_id && r.index == index => {
-            Some(r.raw)
-        }
-        _ => None,
+    ask_raw(backend, f, PARAM, |id, data| {
+        mit::param_read_value(id, data, motor_id, index)
     })
 }
 

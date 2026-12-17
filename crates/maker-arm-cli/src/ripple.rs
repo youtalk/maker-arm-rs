@@ -422,6 +422,12 @@ mod tests {
         assert!(fit(&[c], &[])
             .unwrap_err()
             .contains("unknown motor model RS99"));
+        // A known model whose ripple line nobody measured is refused too.
+        let mut d = run_of(&[(1, 0.05)], &truth(), 0.0, 0);
+        d.header = header(["RS00", "RS10P", "RS10P", "RS00", "RS00", "RS00"]);
+        assert!(fit(&[d], &[])
+            .unwrap_err()
+            .contains("j2: no ripple line was measured on RS10P"));
     }
 
     #[test]
