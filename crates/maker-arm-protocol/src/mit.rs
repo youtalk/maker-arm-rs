@@ -3,16 +3,21 @@
 //!
 //! A command goes to id = motor id. Replies come on `HOST_CAN_ID` with the
 //! motor id in byte 0. Typed parameter replies come on `0x300|id` (read) and
-//! `0x400|id` (write).
+//! `0x400|id` (write), or, on some firmware, on `HOST_CAN_ID` with no motor
+//! id at all ([`parse_host_param_reply`]).
 //!
 //! Ported (with modifications) from maker-arm-sdk maker_arm/protocol.py at
-//! 0245316, Apache-2.0 - see the NOTICE file at the repository root.
+//! a8adf2c, Apache-2.0 - see the NOTICE file at the repository root.
 
-use crate::{Frame, MotorParams, ParamValue, HOST_CAN_ID, KD_MAX, KD_MIN, KP_MAX, KP_MIN};
+use crate::{
+    Frame, MotorParams, ParamValue, HOST_CAN_ID, KD_MAX, KD_MIN, KP_MAX, KP_MIN, MOTOR_ID_MAX,
+    MOTOR_ID_MIN,
+};
 
 pub const PARAM_READ_ID: u32 = 0x300;
 pub const PARAM_WRITE_ID: u32 = 0x400;
 
+const OP_SET_ID: u8 = 0xFA;
 const OP_CLEAR_FAULT: u8 = 0xFB;
 const OP_ENABLE: u8 = 0xFC;
 const OP_DISABLE: u8 = 0xFD;
@@ -70,6 +75,16 @@ pub fn encode_clear_fault(motor_id: u8) -> Frame {
 /// Reads the fault word without clearing it.
 pub fn encode_fault_query(motor_id: u8) -> Frame {
     command(motor_id, 0x00, OP_CLEAR_FAULT)
+}
+
+/// Moves the motor that answers on `motor_id` to `new_id` (RobStride
+/// manuals, section 6, command 7). The change is persistent. The motor
+/// answers with its MCU identifier, not with feedback, so the vendor checks
+/// the change by asking both ids afterwards: only the new one may answer.
+/// `None` when either id is outside `MOTOR_ID_MIN..=MOTOR_ID_MAX`.
+pub fn encode_set_id(motor_id: u8, new_id: u8) -> Option<Frame> {
+    let ids = MOTOR_ID_MIN..=MOTOR_ID_MAX;
+    (ids.contains(&motor_id) && ids.contains(&new_id)).then(|| command(motor_id, new_id, OP_SET_ID))
 }
 
 /// MIT impedance command: `tau_out = kp*(pos - q) + kd*(vel - dq) + tau`.
@@ -222,18 +237,58 @@ pub fn reply_motor_id(id: u32, data: &[u8; 8]) -> Option<u8> {
     }
 }
 
+/// A parameter reply sent to `HOST_CAN_ID` instead of `0x300|id` or
+/// `0x400|id`, as the Maker Arm Pro's motors do (RS00 firmware 0.0.3.36 and
+/// RS10P 0.10.0.4, in the vendor's tests): index LE16, two zero bytes, value
+/// LE32. It names no motor, so `motor_id` is 0, and it does not say whether
+/// it answers a read or a write, so `write` is false.
+///
+/// Its first byte looks like a motor id: a `RUN_MODE` (0x7005) reply of 0
+/// is `05 70 00 00 00 00 00 00`, which [`parse_frame`] reads as a fault
+/// status from motor 5. Only the caller knows which index it waits for, so
+/// a frame counts as this reply only for that `index`, and only while that
+/// read or write is the one parameter access in flight on the bus.
+pub fn parse_host_param_reply(id: u32, data: &[u8; 8], index: u16) -> Option<ParamReply> {
+    let [lo, hi] = index.to_le_bytes();
+    (id == HOST_CAN_ID as u32 && data[..4] == [lo, hi, 0, 0]).then(|| ParamReply {
+        motor_id: 0,
+        index,
+        raw: [data[4], data[5], data[6], data[7]],
+        write: false,
+    })
+}
+
+/// The value of a read of `index` from `motor_id` in one received frame:
+/// the typed read reply on `0x300|id`, or a host-id reply for `index`
+/// ([`parse_host_param_reply`]). The second form is this motor's only while
+/// this read is the one parameter access in flight on the bus.
+pub fn param_read_value(id: u32, data: &[u8; 8], motor_id: u8, index: u16) -> Option<[u8; 4]> {
+    if is_param_id(id) {
+        let r = parse_param_reply(id, data);
+        return (!r.write && r.motor_id == motor_id && r.index == index).then_some(r.raw);
+    }
+    parse_host_param_reply(id, data, index).map(|r| r.raw)
+}
+
+fn parse_param_reply(id: u32, data: &[u8; 8]) -> ParamReply {
+    ParamReply {
+        motor_id: (id & 0x7F) as u8,
+        index: u16::from_le_bytes([data[0], data[1]]),
+        raw: [data[4], data[5], data[6], data[7]],
+        write: id >= PARAM_WRITE_ID,
+    }
+}
+
 /// Decode one received frame. Anything that is not an MIT reply is `None`.
 ///
 /// A `HOST_CAN_ID` reply whose bytes 5 to 7 are zero is a fault status, never
 /// a motion sample: a late fault reply must not become an encoder reading.
+/// A parameter reply on `HOST_CAN_ID` also decodes as a fault status or as
+/// feedback here: a caller that waits for one checks
+/// [`parse_host_param_reply`] first.
 pub fn parse_frame(id: u32, data: &[u8; 8], params: &MotorParams) -> Option<Parsed> {
     if is_param_id(id) {
-        return Some(Parsed::Param(ParamReply {
-            motor_id: (id & 0x7F) as u8,
-            index: u16::from_le_bytes([data[0], data[1]]),
-            raw: [data[4], data[5], data[6], data[7]],
-            write: id >= PARAM_WRITE_ID,
-        }));
+        return Some(Parsed::Param(parse_param_reply(id, data)));
     }
     if id != HOST_CAN_ID as u32 {
         return None;
@@ -288,6 +343,18 @@ pub fn encode_fault_status(motor_id: u8, word: u32) -> Frame {
     let mut data = [0u8; 8];
     data[0] = motor_id;
     data[1..5].copy_from_slice(&word.to_le_bytes());
+    Frame {
+        id: HOST_CAN_ID as u32,
+        data,
+    }
+}
+
+/// A parameter reply on the host id, as firmware that answers there sends
+/// it, for tests and the simulator.
+pub fn encode_host_param_reply(index: u16, raw: [u8; 4]) -> Frame {
+    let mut data = [0u8; 8];
+    data[..2].copy_from_slice(&index.to_le_bytes());
+    data[4..].copy_from_slice(&raw);
     Frame {
         id: HOST_CAN_ID as u32,
         data,

@@ -20,6 +20,16 @@ def test_encode_control_scales_by_model():
     assert (can_id, data) == (2, bytes.fromhex("75d18004cce66969"))
 
 
+def test_encode_control_knows_the_rs10p():
+    import pytest
+
+    # The vendor SDK's bytes at a8adf2c, as in crates/maker-arm-protocol/tests/mit_vectors.rs.
+    can_id, data = m.encode_control(2, -1.0, 0.0, 150.0, 4.5, 15.0, "RS10P")
+    assert (can_id, data) == (2, bytes.fromhex("75d18004cce66adb"))
+    fb = m.parse_frame(0xFD, bytes.fromhex("0360008FF8A08190"), "RS10P")
+    assert fb["torque"] == pytest.approx(3.292307692307695, abs=1e-12)
+
+
 def test_encode_control_refuses_nan():
     import pytest
 
@@ -152,7 +162,7 @@ import math
 
 def test_profile_pins_every_upstream_joint():
     # Same table as crates/maker-arm/src/config.rs::v1_profile_matches_the_vendor_yaml
-    # (maker_arm_v1.yaml at 0245316), asserted through the Python surface so the binding
+    # (maker_arm_v1.yaml at a8adf2c), asserted through the Python surface so the binding
     # cannot drift from the crate. Limits are in degrees.
     p = m.profile()
     expected = [
