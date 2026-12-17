@@ -110,6 +110,20 @@ fn connect_reads_run_mode_where_parameters_work() {
     }
 }
 
+#[test]
+fn the_pro_profile_connects_enables_and_holds() {
+    // RS10P on J2/J3: the simulator encodes with the 10P ranges, and the
+    // session must decode with them to land every joint where it is.
+    let c = ArmConfig::maker_arm_pro();
+    let mut s = Session::connect(Box::new(SimArm::new(&c)), c.clone()).expect("connect");
+    for (i, q) in s.positions().iter().enumerate() {
+        assert!((q - mid(&c, i)).abs() < 1e-3, "joint {i}");
+    }
+    s.enable().expect("enable");
+    assert_eq!(s.state(), SessionState::Enabled);
+    s.disable().expect("disable");
+}
+
 fn is_param_write(id: u32) -> bool {
     id & 0x780 == mit::PARAM_WRITE_ID
 }
