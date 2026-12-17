@@ -1,4 +1,7 @@
-use maker_arm::{ArmConfig, HoldController, Session, SessionError, SessionState, SimArm};
+use maker_arm::{
+    ArmConfig, Energized, HoldController, Session, SessionError, SessionState, SimArm,
+    HELD_TORQUE_NM,
+};
 use maker_arm_protocol::{mit, param_index, ParamValue};
 use maker_arm_transport::{CanBackend, TransportError};
 use std::f64::consts::TAU;
@@ -317,12 +320,15 @@ fn a_failed_release_after_a_failed_enable_names_the_motor() {
     // Motor 3's enable fails, and then motor 6 never shows mode 0 to the
     // checked disable. The caller must learn that motor 6 may still hold
     // torque, so the release error wins over the enable error.
+    // Motor 6 shows mode 2 only from motor 3's preload on: shown before
+    // the enable, it would read as an arm another program holds.
     let c = ArmConfig::maker_arm_v1();
-    let mut sim = SimArm::new(&c);
-    sim.force_mode(6, Some(2));
-    let (backend, cfg) = FlakyBackend::new(sim);
+    let (backend, cfg) = FlakyBackend::new(SimArm::new(&c));
     let mut s = Session::connect(Box::new(backend), c).expect("connect");
-    cfg.lock().unwrap().after_control_to = Some((3, |sim| sim.inject_fault(3, 1 << 14)));
+    cfg.lock().unwrap().after_control_to = Some((3, |sim| {
+        sim.inject_fault(3, 1 << 14);
+        sim.force_mode(6, Some(2));
+    }));
     match s.enable() {
         Err(SessionError::NotDisabled { motors, .. }) if motors == [6] => {}
         other => panic!("expected motor 6 not disabled, got {other:?}"),
@@ -342,6 +348,107 @@ fn enable_refuses_a_silent_motor_before_any_enable() {
     assert_eq!(s.state(), SessionState::Connected);
     let sim = s.backend_as_sim().unwrap();
     assert!((1..=7).all(|m| sim.enables(m) == 0));
+}
+
+/// Enables `motor_id` on the sim as another program would: an enable, then
+/// a control frame at its present position with this feed-forward torque.
+fn hold_from_another_program(sim: &mut SimArm, c: &ArmConfig, motor_id: u8, tau: f64) {
+    let j = c.joint_by_motor_id(motor_id).unwrap();
+    let e = mit::encode_enable(motor_id);
+    sim.send(e.id, &e.data).unwrap();
+    let pos = sim.position(motor_id);
+    let f = mit::encode_control(motor_id, pos, 0.0, 30.0, 1.0, tau, j.model.params()).unwrap();
+    sim.send(f.id, &f.data).unwrap();
+}
+
+/// Only the probe's frames went out since `from`: a non-clearing fault
+/// query and a clearing state read per motor, nothing that changes torque.
+fn only_probe_frames(sent: &[(u32, [u8; 8])], from: usize) {
+    for &(id, data) in &sent[from..] {
+        let m = (id & 0x7F) as u8;
+        let probe = [mit::encode_fault_query(m), mit::encode_clear_fault(m)];
+        assert!(
+            probe.iter().any(|f| (f.id, f.data) == (id, data)),
+            "a frame other than the probe's: {id:#x} {data:02x?}"
+        );
+    }
+}
+
+#[test]
+fn enable_refuses_an_arm_in_run_mode_and_sends_it_nothing() {
+    // Firmware that reports mode: another program enabled motors 2 and 3.
+    // The zero-gain preload would drop the arm, and so would the release
+    // after a failed enable.
+    let c = ArmConfig::maker_arm_v1();
+    let mut sim = SimArm::new(&c);
+    hold_from_another_program(&mut sim, &c, 2, 4.5);
+    hold_from_another_program(&mut sim, &c, 3, 2.0);
+    let (backend, cfg) = FlakyBackend::new(sim);
+    let mut s = Session::connect(Box::new(backend), c.clone()).expect("connect");
+    let from = cfg.lock().unwrap().sent.len();
+    let e = s.enable().unwrap_err();
+    match &e {
+        SessionError::HeldByAnotherProgram { motors } => {
+            assert_eq!(motors, &[(2, Energized::RunMode), (3, Energized::RunMode)])
+        }
+        other => panic!("expected HeldByAnotherProgram, got {other:?}"),
+    }
+    assert!(e.to_string().contains("Nothing was sent to them"), "{e}");
+    assert_eq!(s.state(), SessionState::Connected);
+    only_probe_frames(&cfg.lock().unwrap().sent, from);
+    let sim = s.backend_as_sim().unwrap();
+    assert!(sim.enabled(2) && sim.enabled(3));
+    assert!((1..=7).all(|m| sim.disables(m) == 0));
+    assert!((1..=7).all(|m| sim.enables(m) == u32::from(m == 2 || m == 3)));
+}
+
+#[test]
+fn enable_refuses_a_legacy_arm_that_produces_holding_torque() {
+    // Firmware that reports no mode: a motor that produces torque is
+    // energized. The torque is reported in the joint frame.
+    let c = ArmConfig::maker_arm_v1();
+    let mut sim = SimArm::new(&c);
+    sim.set_params_supported(false);
+    hold_from_another_program(&mut sim, &c, 3, 1.0);
+    hold_from_another_program(&mut sim, &c, 5, -0.5);
+    // Energized too, but a joint that carries no weight is not told apart
+    // from a de-energized one.
+    hold_from_another_program(&mut sim, &c, 6, 0.05);
+    let (backend, cfg) = FlakyBackend::new(sim);
+    let mut s = Session::connect(Box::new(backend), c.clone()).expect("connect");
+    let from = cfg.lock().unwrap().sent.len();
+    let e = s.enable().unwrap_err();
+    let SessionError::HeldByAnotherProgram { motors } = &e else {
+        panic!("expected HeldByAnotherProgram, got {e:?}");
+    };
+    assert_eq!(motors.iter().map(|m| m.0).collect::<Vec<_>>(), [3, 5]);
+    for (&(m, energized), motor_tau) in motors.iter().zip([1.0, -0.5]) {
+        let j = c.joint_by_motor_id(m).unwrap();
+        let p = j.model.params();
+        let Energized::Torque(t) = energized else {
+            panic!("motor {m}: {energized:?}");
+        };
+        assert!((t - j.direction * motor_tau).abs() <= (p.t_max - p.t_min) / 4095.0);
+    }
+    assert!(e.to_string().contains("no mode reported"), "{e}");
+    only_probe_frames(&cfg.lock().unwrap().sent, from);
+    let sim = s.backend_as_sim().unwrap();
+    assert!([3, 5, 6].iter().all(|&m| sim.enabled(m)));
+    assert!((1..=7).all(|m| sim.disables(m) == 0));
+}
+
+#[test]
+fn a_de_energized_motor_reads_below_the_held_torque() {
+    // A de-energized motor reports torque code 2047, half a step below
+    // zero: -0.0034 N m on an RS00 and -0.0042 N m on an RS02, as measured.
+    let off = |p: &maker_arm_protocol::MotorParams| {
+        let t = mit::uint_to_float(2047, p.t_min, p.t_max, 12);
+        assert!(t < 0.0 && t.abs() < HELD_TORQUE_NM, "{t}");
+        t
+    };
+    assert!((off(&maker_arm_protocol::RS00) + 0.0034).abs() < 5e-5);
+    assert!((off(&maker_arm_protocol::RS02) + 0.0042).abs() < 5e-5);
+    off(&maker_arm_protocol::RS10P);
 }
 
 #[test]

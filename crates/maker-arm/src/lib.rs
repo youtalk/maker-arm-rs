@@ -25,6 +25,6 @@ pub use control_loop::{
 };
 pub use controller::{Controller, HoldController};
 pub use health::{FaultReason, HealthMonitor};
-pub use session::{Session, SessionError, SessionState};
+pub use session::{Energized, Session, SessionError, SessionState, HELD_TORQUE_NM};
 pub use sim::SimArm;
 pub use state::{ArmCommand, ArmState, JointCommand, MotorState};

@@ -3,11 +3,12 @@
 //! Connect sends each motor a non-clearing fault query and reads its state
 //! only after a clean answer, infers parameter access from a RUN_MODE read,
 //! and chooses the 2π wrap correction. Enable chooses the wrap again from
-//! fresh positions, then refuses a reported fault, a pose outside the grace
-//! window, a hot gripper and a joint at its health limit, arms the gripper
-//! watchdog where parameters work, then preloads each motor with a
-//! zero-gain frame before it enables it. Disable is checked per motor, then
-//! the gripper watchdog is restored.
+//! fresh positions, then refuses a reported fault, an arm that another
+//! program holds (maker-arm-sdk a8adf2c), a pose outside the grace window, a
+//! hot gripper and a joint at its health limit, arms the gripper watchdog
+//! where parameters work, then preloads each motor with a zero-gain frame
+//! before it enables it. Disable is checked per motor, then the gripper
+//! watchdog is restored.
 //!
 //! One backend, one socket: commands and replies share a single
 //! `CanBackend`, which also resolves the SocketCAN loopback hazard from the
@@ -105,6 +106,13 @@ pub enum SessionError {
     WrongState {
         expected: &'static str,
     },
+    /// Before any frame of the enable, these motors were already energized:
+    /// another program holds the arm. The enable's zero-gain preload would
+    /// drop it, and so would the release after a failed enable, so nothing
+    /// was sent to any motor and torque stays as that program left it.
+    HeldByAnotherProgram {
+        motors: Vec<(u8, Energized)>,
+    },
     /// The checked disable could not confirm these motors off. They may
     /// still hold torque. `cause` is the first other error of the sweep.
     NotDisabled {
@@ -193,6 +201,24 @@ impl std::fmt::Display for SessionError {
             }
             SessionError::WrongState { expected } => {
                 write!(f, "operation requires state {expected}")
+            }
+            SessionError::HeldByAnotherProgram { motors } => {
+                let held: Vec<String> = motors
+                    .iter()
+                    .map(|(m, e)| match e {
+                        Energized::RunMode => format!("{m} (in run mode)"),
+                        Energized::Torque(t) => {
+                            format!("{m} (producing {t:+.2} N m, no mode reported)")
+                        }
+                    })
+                    .collect();
+                write!(
+                    f,
+                    "motors {} are already energized: another program probably holds the arm. \
+                     Nothing was sent to them. Release the arm from that program, or support \
+                     it and press the emergency stop, then enable again",
+                    held.join(", ")
+                )
             }
             SessionError::NotDisabled { motors, cause } => {
                 let ids: Vec<String> = motors.iter().map(u8::to_string).collect();
@@ -295,6 +321,29 @@ const PARAM_TRIES: u32 = 2;
 const PARAM_SPACING: Duration = Duration::from_millis(5);
 /// Between two motors' enables, and between two clearing frames.
 const MOTOR_SPACING: Duration = Duration::from_millis(10);
+
+/// A motor whose firmware reports no mode counts as energized when its
+/// fresh reading shows more torque than this (N m), as in maker-arm-sdk
+/// a8adf2c (`HELD_TORQUE_NM`). A de-energized motor reads torque code 2047,
+/// half a step below zero: -0.0034 N m on an RS00 and -0.0042 N m on an
+/// RS02, in the vendor's measurements and in a candump of a v1 arm
+/// (2026-12-17). Held by a program, the joints that carry the arm's weight
+/// read 1 to 5 N m at hover and at rest alike. In three held runs of that
+/// arm (2026-12-05, about 14,000 ticks), the most loaded joint of a tick
+/// never read under 0.98 N m. A joint that carries no weight can read less
+/// while held, so a hold is told by the arm, not by each motor.
+pub const HELD_TORQUE_NM: f64 = 0.1;
+
+/// What showed a motor energized before an enable
+/// ([`SessionError::HeldByAnotherProgram`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Energized {
+    /// The firmware reports mode, and the mode is 2 (run).
+    RunMode,
+    /// The firmware reports no mode, and the motor produces this torque
+    /// (N m, joint frame), more than [`HELD_TORQUE_NM`].
+    Torque(f64),
+}
 
 impl Session {
     pub fn connect(
@@ -648,6 +697,7 @@ impl Session {
         for &m in &motor_ids {
             self.probe(m)?;
         }
+        self.refuse_a_held_arm()?;
         // The limit window: the wrap is chosen again from these fresh
         // positions, so a motor that restarted a turn away since connect
         // still enables, and one that fits no wrap is refused.
@@ -693,6 +743,37 @@ impl Session {
         }
         self.power_ups.clear();
         Ok(())
+    }
+
+    /// Refuses an arm that another program holds, from the probe's fresh
+    /// readings and before any frame that can change a motor's torque: the
+    /// zero-gain preload would drop the arm, and so would the release after
+    /// a failed enable. A motor is energized when its firmware reports run
+    /// mode, or, on firmware that reports no mode, when it produces more
+    /// than `HELD_TORQUE_NM`. The bus lock keeps a second live session of
+    /// this crate off the bus; this check also covers one that died with
+    /// torque on, and any other program.
+    fn refuse_a_held_arm(&self) -> Result<(), SessionError> {
+        let motors: Vec<(u8, Energized)> = self
+            .config
+            .joints
+            .iter()
+            .zip(&self.slots)
+            .filter_map(|(j, slot)| {
+                let st = &slot.state;
+                if st.params {
+                    (st.mode == 2).then_some((j.motor_id, Energized::RunMode))
+                } else {
+                    (st.torque.abs() > HELD_TORQUE_NM)
+                        .then_some((j.motor_id, Energized::Torque(st.torque)))
+                }
+            })
+            .collect();
+        if motors.is_empty() {
+            Ok(())
+        } else {
+            Err(SessionError::HeldByAnotherProgram { motors })
+        }
     }
 
     /// The vendor's motor watchdog: the gripper only, and only where the
