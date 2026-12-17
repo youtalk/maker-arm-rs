@@ -4,10 +4,23 @@
 //! command and every control frame with feedback, and parameter frames
 //! from a store (only where the firmware has parameter access), on
 //! `0x300|id`/`0x400|id` or, as the Maker Arm Pro's firmware does, on the
-//! host id. Test hooks inject faults, temperature, silence, mode and legacy
-//! firmware. Motion is
-//! an ideal servo: an enabled motor snaps to the commanded position.
+//! host id. Test hooks inject faults, temperature, silence, mode, legacy
+//! firmware, another program's traffic and a host that went silent. Motion
+//! is an ideal servo: an enabled motor snaps to the commanded position.
 //! Anything needing real dynamics belongs on the real arm (MA1), not here.
+//!
+//! Legacy firmware and a silent host (`host_silence`), as recorded on a v1
+//! arm on 2026-12-17: about 0.1 s after the last frame on the bus, an
+//! enabled motor drops its torque, but it keeps its enable and its last
+//! command. The next frame on the bus revives that command: the wrist
+//! joint was back on a dead process's target within 0.2 s of one clearing
+//! state read, 0.05 rad of it in the first 22 ms. Here a frame to any id
+//! does it, the reading the recordings fit best and the harder one to
+//! satisfy. A control frame replaces the command, so a zero-gain frame
+//! ends the revival. The simulator has no clock, so it counts the host's
+//! frames: one that is answered takes about a millisecond, and one that is
+//! not costs the host its reply timeout. A motor still on its old command
+//! `REVIVAL_MS` after the frame that revived it jumps to the old target.
 
 use crate::config::ArmConfig;
 use maker_arm_protocol::{self as p, mit};
@@ -16,6 +29,15 @@ use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
 type Control = (f64, f64, f64, f64, f64);
+
+/// What an answered frame costs the host: the frame and its reply.
+const ANSWERED_MS: u64 = 1;
+/// What an unanswered frame costs the host: at least the session's reply
+/// timeout (a parameter read waits longer).
+const UNANSWERED_MS: u64 = 50;
+/// How long a revived command may stay in force before the joint has
+/// visibly moved.
+const REVIVAL_MS: u64 = 25;
 
 struct SimMotor {
     model: p::MotorParams,
@@ -31,8 +53,28 @@ struct SimMotor {
     pending: Option<Control>,
     /// `pending` as it was at the latest enable.
     preload: Option<Control>,
+    /// The command in force: the last control frame of an enabled motor,
+    /// or the preload of its enable.
+    command: Option<Control>,
+    /// Legacy firmware after a silent host: torque is off, the enable and
+    /// `command` are kept.
+    lapsed: bool,
+    /// When a frame on the bus revived `command` (`SimArm::clock_ms`).
+    revived_at: Option<u64>,
+    revivals: u32,
     enables: u32,
     disables: u32,
+}
+
+impl SimMotor {
+    /// Torque is off and no old command is left to revive.
+    fn switch_off(&mut self) {
+        self.enabled = false;
+        self.torque = 0.0;
+        self.command = None;
+        self.lapsed = false;
+        self.revived_at = None;
+    }
 }
 
 pub struct SimArm {
@@ -44,6 +86,13 @@ pub struct SimArm {
     /// Maker Arm Pro's motors (`mit::parse_host_param_reply`).
     param_replies_to_host: bool,
     replies: VecDeque<(u32, [u8; 8])>,
+    /// Frames that reach the bus while the host listens: `listen` hears
+    /// them one by one.
+    overheard: VecDeque<(u32, [u8; 8])>,
+    /// How many frames the host sent.
+    sent: u64,
+    /// Simulated host time, for the revival of an old command only.
+    clock_ms: u64,
 }
 
 impl SimArm {
@@ -70,6 +119,10 @@ impl SimArm {
                         params: store,
                         pending: None,
                         preload: None,
+                        command: None,
+                        lapsed: false,
+                        revived_at: None,
+                        revivals: 0,
                         enables: 0,
                         disables: 0,
                     },
@@ -81,6 +134,9 @@ impl SimArm {
             params_supported: true,
             param_replies_to_host: false,
             replies: VecDeque::new(),
+            overheard: VecDeque::new(),
+            sent: 0,
+            clock_ms: 0,
         }
     }
 
@@ -136,6 +192,66 @@ impl SimArm {
         self.replies.push_back((id, data));
     }
 
+    /// A frame reaches the bus while the host listens, from another
+    /// program or from a motor that powers up: the next `listen` hears it.
+    pub fn queue_overheard(&mut self, id: u32, data: [u8; 8]) {
+        self.overheard.push_back((id, data));
+    }
+
+    /// How many frames the host sent so far.
+    pub fn frames_sent(&self) -> u64 {
+        self.sent
+    }
+
+    /// The host goes silent for longer than the motors' timeout, as when
+    /// its process is killed. On legacy firmware every enabled motor drops
+    /// its torque and keeps its enable and its command; the caller moves
+    /// the joints to where the arm falls (`set_position`). Newer firmware
+    /// keeps holding, as the vendor documents.
+    pub fn host_silence(&mut self) {
+        if self.params_supported {
+            return;
+        }
+        for m in self.motors.values_mut().filter(|m| m.enabled) {
+            m.lapsed = true;
+            m.revived_at = None;
+            m.torque = 0.0;
+        }
+    }
+
+    /// How often the motor jumped to the target of a command from before a
+    /// `host_silence`.
+    pub fn revivals(&self, motor_id: u8) -> u32 {
+        self.motors[&motor_id].revivals
+    }
+
+    /// Any frame on the bus: a motor that has been on a revived command
+    /// for `REVIVAL_MS` jumps to its target, and a lapsed motor wakes on
+    /// the command it kept. A command without gains or torque moves
+    /// nothing.
+    fn revive(&mut self) {
+        let now = self.clock_ms;
+        for m in self.motors.values_mut() {
+            if m.revived_at.is_some_and(|t| now - t >= REVIVAL_MS) {
+                m.revived_at = None;
+                m.revivals += 1;
+                if let Some((pos, _, _, _, tau)) = m.command {
+                    m.position = pos;
+                    m.torque = tau;
+                }
+            }
+            if m.lapsed {
+                m.lapsed = false;
+                // Zero torque encodes half a step off zero.
+                let step = (m.model.t_max - m.model.t_min) / 4095.0;
+                let acts = m
+                    .command
+                    .is_some_and(|(_, _, kp, kd, tau)| kp > 0.0 || kd > 0.0 || tau.abs() > step);
+                m.revived_at = acts.then_some(now);
+            }
+        }
+    }
+
     pub fn enables(&self, motor_id: u8) -> u32 {
         self.motors[&motor_id].enables
     }
@@ -167,8 +283,7 @@ impl SimArm {
         let mcu = |id: u8| [0xA5, 0x5A, 0, 0, 0, 0, 0, id];
         for &id in ids {
             let m = self.motors.get_mut(&id).unwrap();
-            m.enabled = false;
-            m.torque = 0.0;
+            m.switch_off();
             m.fault_word = 0;
             m.params
                 .insert(p::param_index::CAN_TIMEOUT, 0u32.to_le_bytes());
@@ -216,13 +331,17 @@ impl SimArm {
             }
             0xFB => m.fault_word = 0,
             0xFC => {
+                // An enable keeps the command of a motor that is already
+                // enabled, lapsed or not.
+                if !m.enabled {
+                    m.command = m.pending;
+                }
                 m.enabled = true;
                 m.enables += 1;
                 m.preload = m.pending.take();
             }
             0xFD => {
-                m.enabled = false;
-                m.torque = 0.0;
+                m.switch_off();
                 m.disables += 1;
             }
             0xFE => m.position = 0.0,
@@ -259,33 +378,49 @@ impl SimArm {
 
 impl CanBackend for SimArm {
     fn send(&mut self, id: u32, data: &[u8; 8]) -> Result<(), TransportError> {
+        self.sent += 1;
+        self.revive();
+        let queued = self.replies.len();
         let target = (id & 0x7F) as u8;
-        if !self.motors.contains_key(&target) {
-            return Ok(());
-        }
-        match id & 0x780 {
-            0 if data[..6] == [0xFF; 6] => self.command(target, data[6], data[7]),
-            0 => {
-                let m = self.motors.get_mut(&target).unwrap();
-                let c = mit::decode_control(data, &m.model).expect("not a command");
-                if m.enabled {
-                    m.position = c.0;
-                    m.torque = c.4;
-                } else {
-                    m.pending = Some(c);
+        if self.motors.contains_key(&target) {
+            match id & 0x780 {
+                0 if data[..6] == [0xFF; 6] => self.command(target, data[6], data[7]),
+                0 => {
+                    let m = self.motors.get_mut(&target).unwrap();
+                    let c = mit::decode_control(data, &m.model).expect("not a command");
+                    if m.enabled {
+                        m.position = c.0;
+                        m.torque = c.4;
+                        // The new command ends a revival of the old one.
+                        m.command = Some(c);
+                        m.revived_at = None;
+                    } else {
+                        m.pending = Some(c);
+                    }
+                    self.queue_feedback(target);
                 }
-                self.queue_feedback(target);
+                mit::PARAM_READ_ID | mit::PARAM_WRITE_ID if self.params_supported => {
+                    self.param(id, target, data)
+                }
+                _ => {}
             }
-            mit::PARAM_READ_ID | mit::PARAM_WRITE_ID if self.params_supported => {
-                self.param(id, target, data)
-            }
-            _ => {}
         }
+        self.clock_ms += if self.replies.len() > queued {
+            ANSWERED_MS
+        } else {
+            UNANSWERED_MS
+        };
         Ok(())
     }
 
     fn recv(&mut self, _timeout: Duration) -> Result<Option<(u32, [u8; 8])>, TransportError> {
         Ok(self.replies.pop_front())
+    }
+
+    /// No clock: it hears only the frames a test put on the bus
+    /// (`queue_overheard`). Queued replies stay queued.
+    fn listen(&mut self, _window: Duration) -> Result<Option<(u32, [u8; 8])>, TransportError> {
+        Ok(self.overheard.pop_front())
     }
 
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
@@ -557,6 +692,129 @@ mod tests {
         sim.set_position(6, 3.0);
         send(&mut sim, mit::encode_set_zero(6));
         assert!(feedback(&mut sim, &RS00).position.abs() < 1e-3);
+    }
+
+    /// Motor 4 held 0.3 rad above its position by a program that then died: the motor lapsed
+    /// and the joint fell back.
+    fn lapsed(legacy: bool) -> (SimArm, f64) {
+        let c = ArmConfig::maker_arm_v1();
+        let mut sim = SimArm::new(&c);
+        sim.set_params_supported(!legacy);
+        let rest = sim.position(4);
+        send(&mut sim, mit::encode_enable(4));
+        send(
+            &mut sim,
+            mit::encode_control(4, rest + 0.3, 0.0, 30.0, 2.0, 0.0, &RS00).unwrap(),
+        );
+        while sim.recv(Duration::ZERO).unwrap().is_some() {}
+        sim.host_silence();
+        if legacy {
+            sim.set_position(4, rest);
+        }
+        (sim, rest)
+    }
+
+    #[test]
+    fn a_silent_host_lets_a_legacy_motor_lapse_and_any_frame_revives_it() {
+        let (mut sim, rest) = lapsed(true);
+        assert!(sim.enabled(4));
+        // Frames for another motor: the joint stays down for the first
+        // milliseconds, then it is back on the dead program's target.
+        for _ in 0..REVIVAL_MS {
+            send(&mut sim, mit::encode_fault_query(1));
+        }
+        assert_eq!(sim.revivals(4), 0);
+        assert!((sim.position(4) - rest).abs() < 1e-3);
+        send(&mut sim, mit::encode_fault_query(1));
+        assert_eq!(sim.revivals(4), 1);
+        assert!((sim.position(4) - rest - 0.3).abs() < 1e-3);
+        // It holds there: one revival, however many frames follow.
+        for _ in 0..100 {
+            send(&mut sim, mit::encode_fault_query(1));
+        }
+        assert_eq!(sim.revivals(4), 1);
+    }
+
+    #[test]
+    fn an_unanswered_frame_costs_the_host_its_timeout() {
+        // Legacy firmware never answers a parameter read: the host waits,
+        // and by its next frame the revived motor has moved.
+        let (mut sim, rest) = lapsed(true);
+        send(&mut sim, mit::encode_read_param(1, param_index::RUN_MODE));
+        assert_eq!(sim.revivals(4), 0);
+        send(&mut sim, mit::encode_fault_query(1));
+        assert_eq!(sim.revivals(4), 1);
+        assert!((sim.position(4) - rest - 0.3).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_zero_gain_frame_ends_a_revival() {
+        let (mut sim, rest) = lapsed(true);
+        send(&mut sim, mit::encode_fault_query(4));
+        send(&mut sim, mit::encode_clear_fault(4));
+        send(
+            &mut sim,
+            mit::encode_control(4, rest, 0.0, 0.0, 0.0, 0.0, &RS00).unwrap(),
+        );
+        for _ in 0..100 {
+            send(&mut sim, mit::encode_fault_query(1));
+            send(&mut sim, mit::encode_clear_fault(4));
+        }
+        assert_eq!(sim.revivals(4), 0);
+        assert!((sim.position(4) - rest).abs() < 1e-3);
+        // A second silence finds only the zero-gain command.
+        sim.host_silence();
+        for _ in 0..100 {
+            send(&mut sim, mit::encode_fault_query(1));
+        }
+        assert_eq!(sim.revivals(4), 0);
+    }
+
+    #[test]
+    fn a_disable_or_a_power_cycle_leaves_no_command_to_revive() {
+        for power_cycle in [false, true] {
+            let (mut sim, rest) = lapsed(true);
+            if power_cycle {
+                sim.power_cycle();
+            } else {
+                send(&mut sim, mit::encode_disable(4));
+            }
+            for _ in 0..100 {
+                send(&mut sim, mit::encode_fault_query(1));
+            }
+            assert_eq!(sim.revivals(4), 0);
+            assert!((sim.position(4) - rest).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn newer_firmware_keeps_holding_through_a_silent_host() {
+        let (mut sim, rest) = lapsed(false);
+        assert!((sim.position(4) - rest - 0.3).abs() < 1e-3);
+        send(&mut sim, mit::encode_clear_fault(4));
+        assert_eq!(feedback(&mut sim, &RS00).mode, 2);
+        for _ in 0..100 {
+            send(&mut sim, mit::encode_fault_query(1));
+        }
+        assert_eq!(sim.revivals(4), 0);
+        assert!((sim.position(4) - rest - 0.3).abs() < 1e-3);
+    }
+
+    #[test]
+    fn listen_hears_only_what_a_test_put_on_the_bus() {
+        let c = ArmConfig::maker_arm_v1();
+        let mut sim = SimArm::new(&c);
+        send(&mut sim, mit::encode_fault_query(1));
+        // A queued reply is not another program's frame.
+        assert_eq!(sim.listen(Duration::from_secs(1)).unwrap(), None);
+        sim.queue_overheard(0x004, [1; 8]);
+        assert_eq!(
+            sim.listen(Duration::from_secs(1)).unwrap(),
+            Some((0x004, [1; 8]))
+        );
+        assert_eq!(sim.listen(Duration::from_secs(1)).unwrap(), None);
+        assert_eq!(sim.frames_sent(), 1);
+        assert!(sim.recv(Duration::ZERO).unwrap().is_some());
     }
 
     #[test]

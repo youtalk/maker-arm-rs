@@ -28,6 +28,11 @@ impl CanBackend for MockBackend {
     fn recv(&mut self, _timeout: Duration) -> Result<Option<(u32, [u8; 8])>, TransportError> {
         Ok(self.incoming.pop_front())
     }
+
+    /// The scripted frames are replies, never another sender's.
+    fn listen(&mut self, _window: Duration) -> Result<Option<(u32, [u8; 8])>, TransportError> {
+        Ok(None)
+    }
 }
 
 #[cfg(test)]

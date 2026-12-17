@@ -767,6 +767,10 @@ impl CanBackend for Tap {
             }
         }
     }
+
+    fn listen(&mut self, window: Duration) -> Result<Option<(u32, [u8; 8])>, TransportError> {
+        self.sim.listen(window)
+    }
 }
 
 #[test]
@@ -977,6 +981,10 @@ impl CanBackend for Enobufs {
         self.sim.recv(timeout)
     }
 
+    fn listen(&mut self, window: Duration) -> Result<Option<(u32, [u8; 8])>, TransportError> {
+        self.sim.listen(window)
+    }
+
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         Some(&mut self.sim)
     }
@@ -1131,6 +1139,10 @@ impl CanBackend for HeldObject {
         self.sim.recv(timeout)
     }
 
+    fn listen(&mut self, window: Duration) -> Result<Option<(u32, [u8; 8])>, TransportError> {
+        self.sim.listen(window)
+    }
+
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         Some(&mut self.sim)
     }
@@ -1216,6 +1228,10 @@ impl CanBackend for Delayed {
         }
     }
 
+    fn listen(&mut self, window: Duration) -> Result<Option<(u32, [u8; 8])>, TransportError> {
+        self.sim.listen(window)
+    }
+
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         Some(&mut self.sim)
     }
@@ -1294,6 +1310,10 @@ impl CanBackend for Shared {
 
     fn recv(&mut self, timeout: Duration) -> Result<Option<(u32, [u8; 8])>, TransportError> {
         self.0.lock().unwrap().sim.recv(timeout)
+    }
+
+    fn listen(&mut self, window: Duration) -> Result<Option<(u32, [u8; 8])>, TransportError> {
+        self.0.lock().unwrap().sim.listen(window)
     }
 }
 

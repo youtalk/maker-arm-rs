@@ -404,8 +404,10 @@ enum Command {
 }
 
 /// A real bus comes with its lock, which the caller holds for the whole command: the probes of
-/// scan, doctor and zero clear faults, zero disables every motor and the enable of hold sends
-/// zero-gain frames, which would drop an arm that a serve daemon holds.
+/// scan, doctor and zero clear faults and send zero-gain frames, zero disables every motor and
+/// so does a failed enable of hold, which would drop an arm that a serve daemon holds. The lock
+/// keeps this CLI's own processes apart. Any other program is heard on the bus before the first
+/// frame (`maker_arm_cli::listen`, `Session::connect`).
 fn open_backend(
     cli: &Cli,
     config: &ArmConfig,
@@ -790,6 +792,7 @@ fn main() -> Result<(), String> {
             count,
             ..
         } => {
+            maker_arm_cli::listen(backend.as_mut())?;
             let (start, mut wraps) = (std::time::Instant::now(), None);
             let mut out = std::io::stdout().lock();
             // The fault word last shown per motor.
@@ -825,6 +828,7 @@ fn main() -> Result<(), String> {
             }
         }
         Command::Scan { .. } => {
+            maker_arm_cli::listen(backend.as_mut())?;
             let rows = maker_arm_cli::scan(backend.as_mut(), &config).map_err(|e| e.to_string())?;
             println!(
                 "{:>3} {:>8} {:>5} {:>7} {:>9} {:>4} {:>6} {:>6} fault",
@@ -849,6 +853,7 @@ fn main() -> Result<(), String> {
             }
         }
         Command::Doctor => {
+            maker_arm_cli::listen(backend.as_mut())?;
             let report =
                 maker_arm_cli::doctor(backend.as_mut(), &config).map_err(|e| e.to_string())?;
             for r in &report.rows {
@@ -887,6 +892,7 @@ fn main() -> Result<(), String> {
                     return Err("aborted".into());
                 }
             }
+            maker_arm_cli::listen(backend.as_mut())?;
             // Runs after every motor is disabled.
             let confirm = || {
                 if yes {

@@ -289,6 +289,10 @@ impl CanBackend for Recorder {
     fn recv(&mut self, timeout: Duration) -> Result<Option<(u32, [u8; 8])>, TransportError> {
         self.sim.recv(timeout)
     }
+
+    fn listen(&mut self, window: Duration) -> Result<Option<(u32, [u8; 8])>, TransportError> {
+        self.sim.listen(window)
+    }
 }
 
 #[test]
@@ -603,4 +607,94 @@ fn watch_reports_the_fault_word_of_a_faulted_motor() {
     // A faulted motor gets no state read, so it reads nan like an absent one.
     assert!(q[2].is_nan());
     assert_eq!(faults, [0, 0, 1 << 14, 0, 0, 0, 0]);
+}
+
+/// A legacy arm that a program held and then died on: every motor still has that program's
+/// command, 0.3 rad above where the joint fell to. `(motor, fallen position)` per motor.
+fn fallen_legacy_arm(c: &ArmConfig) -> (SimArm, Vec<(u8, f64)>) {
+    let mut sim = SimArm::new(c);
+    sim.set_params_supported(false);
+    let mut fallen = Vec::new();
+    for j in &c.joints {
+        let (m, pos) = (j.motor_id, sim.position(j.motor_id));
+        let e = mit::encode_enable(m);
+        sim.send(e.id, &e.data).unwrap();
+        let f = mit::encode_control(m, pos + 0.3, 0.0, 30.0, 1.0, 0.5, j.model.params()).unwrap();
+        sim.send(f.id, &f.data).unwrap();
+        fallen.push((m, pos));
+    }
+    while sim.recv(Duration::ZERO).unwrap().is_some() {}
+    sim.host_silence();
+    for &(m, pos) in &fallen {
+        sim.set_position(m, pos);
+    }
+    (sim, fallen)
+}
+
+#[test]
+fn scan_doctor_and_watch_do_not_revive_the_command_a_dead_program_left() {
+    // Any frame on the bus revives the old commands, and legacy firmware never answers the
+    // parameter reads: every motor is on a zero-gain frame before the first of them.
+    let c = ArmConfig::maker_arm_v1();
+    let still = |sim: &SimArm, fallen: &[(u8, f64)]| {
+        for &(m, pos) in fallen {
+            assert_eq!(sim.revivals(m), 0, "motor {m} went back to the old target");
+            assert!((sim.position(m) - pos).abs() < 1e-3, "motor {m} moved");
+        }
+    };
+    let (mut sim, fallen) = fallen_legacy_arm(&c);
+    scan(&mut sim, &c).expect("scan");
+    still(&sim, &fallen);
+    let (mut sim, fallen) = fallen_legacy_arm(&c);
+    doctor(&mut sim, &c).expect("doctor");
+    still(&sim, &fallen);
+    let (mut sim, fallen) = fallen_legacy_arm(&c);
+    let mut wraps = None;
+    for _ in 0..20 {
+        watch_sweep(&mut sim, &c, &GripMap::provisional(), &mut wraps).expect("watch");
+    }
+    still(&sim, &fallen);
+}
+
+#[test]
+fn the_probe_sends_a_motor_in_run_mode_no_zero_gain_frame() {
+    // Firmware that reports mode: another program holds the arm through motor 2, and a
+    // zero-gain frame would drop it.
+    let c = ArmConfig::maker_arm_v1();
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let mut b = Recorder {
+        sim: SimArm::new(&c),
+        sent: sent.clone(),
+    };
+    let e = mit::encode_enable(2);
+    b.sim.send(e.id, &e.data).unwrap();
+    while b.sim.recv(Duration::ZERO).unwrap().is_some() {}
+    let rows = scan(&mut b, &c).expect("scan");
+    assert_eq!(rows[1].mode, 2);
+    let control = |m: u32| {
+        let sent = sent.lock().unwrap();
+        sent.iter()
+            .filter(|(id, data)| *id == m && data[..6] != [0xFF; 6])
+            .count()
+    };
+    assert_eq!(control(2), 0);
+    assert!((1..=7).filter(|&m| m != 2).all(|m| control(m) == 1));
+}
+
+#[test]
+fn listen_refuses_a_bus_another_program_talks_on() {
+    let c = ArmConfig::maker_arm_v1();
+    let mut sim = SimArm::new(&c);
+    maker_arm_cli::listen(&mut sim).expect("a silent bus");
+    // A power-up announcement is no program.
+    sim.queue_overheard(
+        maker_arm_transport::POWER_UP_ID,
+        [0xA5, 0x5A, 0, 0, 0, 0, 0, 1],
+    );
+    maker_arm_cli::listen(&mut sim).expect("a motor that powers up");
+    sim.queue_overheard(0x0FD, [1, 0x80, 0, 0x80, 0, 0x80, 0x01, 0x22]);
+    let e = maker_arm_cli::listen(&mut sim).unwrap_err();
+    assert!(e.contains("another program is talking on the bus"), "{e}");
+    assert!(e.contains("0x0fd"), "{e}");
+    assert_eq!(sim.frames_sent(), 0);
 }

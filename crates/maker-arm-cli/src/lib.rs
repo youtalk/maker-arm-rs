@@ -15,7 +15,7 @@ pub mod runlog;
 pub mod sweep;
 pub mod wire;
 
-use maker_arm::{ArmConfig, JointConfig, MotorModel};
+use maker_arm::{ArmConfig, JointConfig, MotorModel, SessionError};
 use maker_arm_protocol::{self as p, mit};
 use maker_arm_transport::{CanBackend, TransportError};
 use std::f64::consts::TAU;
@@ -85,8 +85,24 @@ struct Probe {
     feedback: Option<mit::Feedback>,
 }
 
+/// Listens before the first frame of a command that talks to the motors itself (scan, doctor,
+/// zero), as `Session::connect` does: the error of a bus that another program talks on, and
+/// then nothing may be sent. The probe's zero-gain frames would drop an arm that program
+/// holds.
+pub fn listen(backend: &mut dyn CanBackend) -> Result<(), String> {
+    let mut announced = std::collections::HashSet::new();
+    match maker_arm::overhear(backend, &mut announced, |_, _| {}).map_err(|e| e.to_string())? {
+        Some(id) => Err(SessionError::BusBusy { id }.to_string()),
+        None => Ok(()),
+    }
+}
+
 /// The session's probe order: a non-clearing fault query, then the clearing state read only
-/// after a clean answer, so a reported fault is never erased. Torque is never touched.
+/// after a clean answer, so a reported fault is never erased, then a zero-gain frame at the
+/// measured pose unless the motor reports run mode or calibration. On legacy firmware a motor
+/// keeps the command of a program that died, and any frame on the bus revives it
+/// (`maker_arm::session`): the zero-gain frame replaces that command and produces no torque.
+/// A motor in run mode gets none, since another program may hold the arm through it.
 /// `None` when the motor does not answer the fault query.
 fn probe_one(
     backend: &mut dyn CanBackend,
@@ -106,20 +122,20 @@ fn probe_one(
     let Some(fault_word) = word else {
         return Ok(None);
     };
+    let state = |r| match r {
+        mit::Parsed::Feedback(fb) if fb.motor_id == m => Some(fb),
+        _ => None,
+    };
     let feedback = if fault_word == 0 {
-        ask(
-            backend,
-            mit::encode_clear_fault(m),
-            REPLY,
-            params,
-            |r| match r {
-                mit::Parsed::Feedback(fb) if fb.motor_id == m => Some(fb),
-                _ => None,
-            },
-        )?
+        ask(backend, mit::encode_clear_fault(m), REPLY, params, state)?
     } else {
         None
     };
+    if let Some(fb) = feedback.filter(|fb| fb.mode == 0) {
+        let zero_gain = mit::encode_control(m, fb.position, 0.0, 0.0, 0.0, 0.0, params)
+            .expect("a measured position always encodes");
+        ask(backend, zero_gain, REPLY, params, state)?;
+    }
     Ok(Some(Probe {
         fault_word,
         feedback,
@@ -144,9 +160,15 @@ pub fn scan(
     backend: &mut dyn CanBackend,
     config: &ArmConfig,
 ) -> Result<Vec<ScanRow>, TransportError> {
-    let mut rows = Vec::new();
+    // Every motor is probed before the first parameter read: legacy firmware never answers
+    // one, and during that wait a motor not yet on its zero-gain frame would act on the
+    // command of a program that died.
+    let mut probes = Vec::new();
     for j in &config.joints {
-        let probe = probe_one(backend, j)?;
+        probes.push(probe_one(backend, j)?);
+    }
+    let mut rows = Vec::new();
+    for (j, probe) in config.joints.iter().zip(probes) {
         let params =
             probe.is_some() && read_param(backend, j.motor_id, p::param_index::RUN_MODE)?.is_some();
         let fb = probe.as_ref().and_then(|pr| pr.feedback);
@@ -166,8 +188,8 @@ pub fn scan(
 }
 
 /// One `scan --watch` sweep: J1 to J6 in URDF-frame radians and the jaw in metres per jaw, NaN for
-/// a motor that gives no state. It probes like `scan`, so it never enables or commands a motor
-/// and never clears a reported fault. The first sweep that hears all six joints picks each
+/// a motor that gives no state. It probes like `scan`, so it never enables a motor, gives it no
+/// command but the zero-gain frame, and never clears a reported fault. The first sweep that hears all six joints picks each
 /// joint's 2-pi wrap like `Session::connect` does and `wraps` keeps it for the later sweeps.
 /// Each motor's fault word comes back too, 0 for a clean or absent motor: a faulted motor reads
 /// NaN like an absent one.
