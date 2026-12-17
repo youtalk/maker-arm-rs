@@ -109,6 +109,30 @@ pub trait CanBackend: Send {
         Ok(false)
     }
 
+    /// Listens before this side talks: waits up to `window` for a frame and
+    /// returns the first one, or `None` when the bus stayed silent for all
+    /// of `window`. A caller that has sent nothing yet hears only other
+    /// senders: a motor's power-up announcement, or another program's
+    /// frames, which CAN_RAW loops back to every other socket on the
+    /// interface.
+    ///
+    /// The default waits on the clock, which is right for a real bus. A
+    /// backend that pops from memory has no clock and no other sender: it
+    /// answers at once (`MockBackend` and `ReplayBackend` hear nothing).
+    /// A wrapper passes the call on to the backend it wraps.
+    fn listen(&mut self, window: Duration) -> Result<Option<(u32, [u8; 8])>, TransportError> {
+        let deadline = Instant::now() + window;
+        loop {
+            // A fixed slice, as in `send_and_wait`.
+            if let Some(frame) = self.recv(RECV_SLICE)? {
+                return Ok(Some(frame));
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+        }
+    }
+
     /// Test support: downcast access to the concrete backend.
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         None

@@ -1,13 +1,39 @@
 //! Arm session: state machine and bus I/O over the RobStride MIT protocol,
 //! following the vendor SDK's arm.py (maker-arm-sdk 0245316, spec 6.2).
-//! Connect sends each motor a non-clearing fault query and reads its state
-//! only after a clean answer, infers parameter access from a RUN_MODE read,
-//! and chooses the 2π wrap correction. Enable chooses the wrap again from
-//! fresh positions, then refuses a reported fault, a pose outside the grace
-//! window, a hot gripper and a joint at its health limit, arms the gripper
-//! watchdog where parameters work, then preloads each motor with a
-//! zero-gain frame before it enables it. Disable is checked per motor, then
-//! the gripper watchdog is restored.
+//! Connect listens before its first frame and refuses a bus that another
+//! program talks on. Then it sends each motor a non-clearing fault query,
+//! reads its state only after a clean answer and leaves it on a zero-gain
+//! command unless it is in run mode, infers parameter access from a
+//! RUN_MODE read, and chooses the 2π wrap correction. Enable listens and
+//! probes in the same way, chooses the wrap again from fresh positions,
+//! then refuses a reported fault, a motor in run mode (maker-arm-sdk
+//! a8adf2c), a pose outside the grace window, a hot gripper and a joint at
+//! its health limit, arms the gripper watchdog where parameters work, then
+//! preloads each motor with a zero-gain frame before it enables it. Disable
+//! is checked per motor, then the gripper watchdog is restored.
+//!
+//! Legacy firmware keeps a dead program's command (a v1 arm, candumps of
+//! 2026-12-17). About 0.1 s after the last frame on the bus, a motor drops
+//! its torque: the arm falls, and the vendor's "joints 1 to 6 keep holding
+//! their last command" does not hold there. The motor keeps its enable and
+//! its command, and its next frame revives it. One clearing state read
+//! threw the wrist joint 0.33 rad back to the dead program's target in
+//! 0.2 s, at the torque of the old gains, and during a connect that read
+//! every motor once and then sent parameter reads 120 ms apart, the arm
+//! moved in jerks. A frame for another motor did not wake a motor: under
+//! this probe two joints were still at rest at their first reading, 4 to
+//! 9 ms after the first frame on the bus and 1 ms after their own fault
+//! query, with a torque of up to 1.8 N m that was still rising. A control
+//! frame replaces the command: joints that got a zero-gain frame gave no
+//! torque through every later read. So the probe sends each motor its
+//! zero-gain frame right after its state read, about 1.5 ms after its
+//! first frame, and every motor before anything slow. On that arm, a
+//! `hold` after a killed `hold` then moved the wrist joint 0.004 rad, with
+//! the dead program's target 0.39 rad away.
+//! A program that holds a legacy arm therefore sends all the time, and a
+//! silent bus means that none holds it: that is what the listening tells.
+//! Firmware that reports mode keeps holding without traffic, and there
+//! mode 2 tells.
 //!
 //! One backend, one socket: commands and replies share a single
 //! `CanBackend`, which also resolves the SocketCAN loopback hazard from the
@@ -105,6 +131,20 @@ pub enum SessionError {
     WrongState {
         expected: &'static str,
     },
+    /// A frame arrived while this session listened, before the first frame
+    /// of a connect or of an enable: another program is talking on the bus.
+    /// The session sent nothing. `id` is that frame's CAN id.
+    BusBusy {
+        id: u32,
+    },
+    /// The enable's probe found these motors in run mode, on firmware that
+    /// reports mode: another program holds the arm, or left it energized.
+    /// The enable's zero-gain preload would drop it, and so would the
+    /// release after a failed enable. These motors were only read, and
+    /// torque stays as that program left it.
+    HeldByAnotherProgram {
+        motors: Vec<u8>,
+    },
     /// The checked disable could not confirm these motors off. They may
     /// still hold torque. `cause` is the first other error of the sweep.
     NotDisabled {
@@ -193,6 +233,25 @@ impl std::fmt::Display for SessionError {
             }
             SessionError::WrongState { expected } => {
                 write!(f, "operation requires state {expected}")
+            }
+            SessionError::BusBusy { id } => {
+                write!(
+                    f,
+                    "another program is talking on the bus: a frame with id {id:#05x} arrived \
+                     while this one listened. Nothing was sent. Stop that program, then try \
+                     again. A motor that powered up a moment ago also sends one frame: then \
+                     try again in a few seconds"
+                )
+            }
+            SessionError::HeldByAnotherProgram { motors } => {
+                let ids: Vec<String> = motors.iter().map(u8::to_string).collect();
+                write!(
+                    f,
+                    "motors {} are in run mode: another program holds the arm, or left it \
+                     energized. They were only read. Release the arm from that program, or \
+                     support it and press the emergency stop, then enable again",
+                    ids.join(", ")
+                )
             }
             SessionError::NotDisabled { motors, cause } => {
                 let ids: Vec<String> = motors.iter().map(u8::to_string).collect();
@@ -296,6 +355,50 @@ const PARAM_SPACING: Duration = Duration::from_millis(5);
 /// Between two motors' enables, and between two clearing frames.
 const MOTOR_SPACING: Duration = Duration::from_millis(10);
 
+/// How long a bus must stay silent before the first frame goes out. On
+/// legacy firmware a motor drops its torque about 0.1 s after the last
+/// frame on the bus (0.3 s of silence found the wrist joint of a v1 arm
+/// already falling, 2026-12-17), so a program that holds such an arm sends
+/// more often than that.
+pub const LISTEN: Duration = Duration::from_millis(300);
+
+/// Listens for [`LISTEN`] on a bus this process has sent nothing on, or has
+/// just drained. `Some(id)` is the CAN id of a frame from another program,
+/// and the caller sends nothing.
+///
+/// A motor that powers up is no program. It announces its MCU id on
+/// extended id 0x7FFE, and 0.2 to 1.2 s later it sends that MCU id once
+/// more on its own motor id, where another program's control frames go
+/// too. `announced` holds the MCU ids heard so far: an announcement joins
+/// it, and a frame on a motor id counts as a power-up only with a payload
+/// that is in it. Each power-up frame goes to `power_up`, and the listening
+/// goes on. With an empty `announced`, a motor's own-id frame whose
+/// announcement came before the listening reads as another program: the
+/// caller tries again.
+pub fn overhear(
+    backend: &mut dyn CanBackend,
+    announced: &mut HashSet<u64>,
+    mut power_up: impl FnMut(u32, &[u8; 8]),
+) -> Result<Option<u32>, TransportError> {
+    let deadline = Instant::now() + LISTEN;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let Some((id, data)) = backend.listen(left)? else {
+            return Ok(None);
+        };
+        let mcu = u64::from_be_bytes(data);
+        if id == POWER_UP_ID {
+            announced.insert(mcu);
+        } else if id > 0x7F || !announced.contains(&mcu) {
+            return Ok(Some(id));
+        }
+        power_up(id, &data);
+        if left.is_zero() {
+            return Ok(None);
+        }
+    }
+}
+
 impl Session {
     pub fn connect(
         backend: Box<dyn CanBackend>,
@@ -336,10 +439,9 @@ impl Session {
             power_ups: HashSet::new(),
             awaited_param: None,
         };
+        s.listen()?;
+        s.probe_all()?;
         let motor_ids: Vec<u8> = s.config.joints.iter().map(|j| j.motor_id).collect();
-        for m in &motor_ids {
-            s.probe(*m)?;
-        }
         // Parameter access, inferred per motor from a RUN_MODE read.
         for (i, &m) in motor_ids.iter().enumerate() {
             let mut reply = None;
@@ -425,9 +527,55 @@ impl Session {
         first_err.map_or(Ok(()), Err)
     }
 
+    /// Refuses a bus that another program talks on, before the first frame
+    /// of a connect or of an enable ([`overhear`]). A motor's power-up
+    /// frames heard meanwhile are dispatched like any other.
+    fn listen(&mut self) -> Result<(), SessionError> {
+        let mut announced = self.power_ups.clone();
+        let mut power_ups = Vec::new();
+        let heard = overhear(self.backend.as_mut(), &mut announced, |id, data| {
+            power_ups.push((id, *data));
+        });
+        for (id, data) in power_ups {
+            self.dispatch(id, &data);
+        }
+        heard?.map_or(Ok(()), |id| Err(SessionError::BusBusy { id }))
+    }
+
+    /// Probes every motor in order. On legacy firmware a motor that is
+    /// not probed keeps the command a dead program left, and whatever
+    /// talks to it next revives that command. So once a motor has
+    /// answered, the sweep goes on to the last motor whatever a motor
+    /// reports, and the first error comes back after it: every motor that
+    /// answers is on a zero-gain command by then. While no motor has
+    /// answered, the first error ends the sweep, as on an unpowered arm. A
+    /// transport error always ends it.
+    fn probe_all(&mut self) -> Result<(), SessionError> {
+        let motor_ids: Vec<u8> = self.config.joints.iter().map(|j| j.motor_id).collect();
+        let (mut answered, mut first_err) = (false, None);
+        for m in motor_ids {
+            match self.probe(m) {
+                Ok(()) => answered = true,
+                Err(SessionError::Probe { motor_id }) if !answered => {
+                    return Err(SessionError::Probe { motor_id });
+                }
+                Err(e @ SessionError::Transport(_)) => return Err(e),
+                Err(e) => {
+                    answered = true;
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        first_err.map_or(Ok(()), Err)
+    }
+
     /// The vendor's order: a non-clearing fault query first, then the
     /// clearing state read only after a clean answer, so a reported fault
-    /// is never erased.
+    /// is never erased. Then a zero-gain frame at the measured pose, which
+    /// replaces a command that a dead program left in the motor and
+    /// produces no torque. A motor that reports run mode or calibration
+    /// gets none: on firmware that reports mode, another program may hold
+    /// the arm through that motor, and the frame would drop it.
     fn probe(&mut self, motor_id: u8) -> Result<(), SessionError> {
         let idx = self.index_of(motor_id).expect("known motor");
         if !self.ask(idx, mit::encode_fault_query(motor_id), true, REPLY_TRIES)? {
@@ -447,7 +595,26 @@ impl Session {
                 word: st.fault_word,
             });
         }
+        if st.mode == 0 && !self.ask(idx, self.zero_gain(idx), false, REPLY_TRIES)? {
+            return Err(SessionError::Probe { motor_id });
+        }
         Ok(())
+    }
+
+    /// A control frame for motor slot `idx` at its measured pose with no
+    /// gains and no torque.
+    fn zero_gain(&self, idx: usize) -> p::Frame {
+        let j = &self.config.joints[idx];
+        mit::encode_control(
+            j.motor_id,
+            self.slots[idx].raw_position,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            j.model.params(),
+        )
+        .expect("a measured position always encodes")
     }
 
     /// Drains the queue, then sends `f` to motor slot `idx` and waits
@@ -640,14 +807,16 @@ impl Session {
                 expected: "Connected",
             });
         }
+        // Another program may have come to the bus since the connect: what
+        // is queued is old, so it is drained, and only a fresh frame counts.
+        self.drain()?;
+        self.listen()?;
         // Gates: fresh fault status and position from every motor (cached
         // values never authorize torque), then limits and temperatures: the
         // gripper below its enable limit, every joint below the health limit
         // that would fault the first tick (ruling R31), before any torque.
-        let motor_ids: Vec<u8> = self.config.joints.iter().map(|j| j.motor_id).collect();
-        for &m in &motor_ids {
-            self.probe(m)?;
-        }
+        self.probe_all()?;
+        self.refuse_run_mode()?;
         // The limit window: the wrap is chosen again from these fresh
         // positions, so a motor that restarted a turn away since connect
         // still enables, and one that fits no wrap is refused.
@@ -695,6 +864,30 @@ impl Session {
         Ok(())
     }
 
+    /// Refuses an arm that another program holds through a motor in run
+    /// mode, from the probe's fresh readings: the probe sent that motor no
+    /// zero-gain frame, and the enable's preload would drop the arm, as
+    /// would the release after a failed enable. Only firmware that reports
+    /// mode shows it. It keeps holding after its program died, so the bus
+    /// can be silent. Legacy firmware always reports mode 0: a program
+    /// that holds such an arm is heard on the bus instead (`listen`). The
+    /// bus lock keeps a second live session of this crate off the bus.
+    fn refuse_run_mode(&self) -> Result<(), SessionError> {
+        let motors: Vec<u8> = self
+            .config
+            .joints
+            .iter()
+            .zip(&self.slots)
+            .filter(|(_, slot)| slot.state.mode == 2)
+            .map(|(j, _)| j.motor_id)
+            .collect();
+        if motors.is_empty() {
+            Ok(())
+        } else {
+            Err(SessionError::HeldByAnotherProgram { motors })
+        }
+    }
+
     /// The vendor's motor watchdog: the gripper only, and only where the
     /// firmware has parameter access. The original value is kept for the
     /// restore after a checked disable.
@@ -730,18 +923,8 @@ impl Session {
     /// reply must show mode 2 where the firmware reports mode.
     fn preload_and_enable(&mut self) -> Result<(), SessionError> {
         for i in 0..self.config.joints.len() {
-            let j = &self.config.joints[i];
-            let m = j.motor_id;
-            let f = mit::encode_control(
-                m,
-                self.slots[i].raw_position,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                j.model.params(),
-            )
-            .expect("a measured position always encodes");
+            let m = self.config.joints[i].motor_id;
+            let f = self.zero_gain(i);
             if !self.ask(i, f, false, 1)? || !self.ask(i, mit::encode_enable(m), false, 1)? {
                 return Err(SessionError::Probe { motor_id: m });
             }
@@ -795,17 +978,7 @@ impl Session {
         // No drain before these sends: a broken receive must not keep a
         // disable off the bus.
         for i in 0..n {
-            let j = &self.config.joints[i];
-            let f = mit::encode_control(
-                j.motor_id,
-                self.slots[i].raw_position,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                j.model.params(),
-            )
-            .expect("a measured position always encodes");
+            let f = self.zero_gain(i);
             note(self.send_to(i, f, false, wait));
         }
         for i in 0..n {

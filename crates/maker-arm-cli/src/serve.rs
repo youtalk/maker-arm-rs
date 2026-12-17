@@ -872,7 +872,8 @@ fn first_tick(
 struct NotStarted {
     session: Session,
     why: String,
-    /// A disable did not confirm every motor off: one may still hold torque.
+    /// A disable did not confirm every motor off, or another program holds the arm or talks
+    /// on the bus: a motor may hold torque.
     torque: bool,
 }
 
@@ -882,20 +883,29 @@ type Started = Result<(RunningArm, Arc<TrackingShared>), Box<NotStarted>>;
 /// Enables `session` behind every enable gate, starts the loop on `ctrl` and waits for its
 /// first tick. The first enable and every later `Enable` take this one path. With `sweep`,
 /// a failed enable also disables every motor: at the start, a dead daemon may have left one
-/// on.
+/// enabled, which legacy firmware does not show (it reports no mode). Never after
+/// `HeldByAnotherProgram` or `BusBusy`: the enable found another program on the arm, and a
+/// disable would drop what that program holds.
 fn start(
     mut session: Session,
     ctrl: TrackingController,
     rt: Option<LoopRt>,
     sweep: bool,
 ) -> Started {
+    let held = |e: &SessionError| {
+        matches!(
+            e,
+            SessionError::HeldByAnotherProgram { .. } | SessionError::BusBusy { .. }
+        )
+    };
     let why = match session.enable() {
         // Released, every motor confirmed off at the release. After any frame that can enable
         // a motor, `Session::enable` disables every motor itself, and only its `NotDisabled`
         // names one that may hold torque. A failed gate sent no such frame, and a disable
-        // here would only fail on a silent motor.
-        Err(e) if !sweep => {
-            let torque = matches!(e, SessionError::NotDisabled { .. });
+        // here would only fail on a silent motor. An arm that another program holds or drives
+        // keeps the torque of that program.
+        Err(e) if !sweep || held(&e) => {
+            let torque = held(&e) || matches!(e, SessionError::NotDisabled { .. });
             let why = format!("enable: {e}");
             return Err(Box::new(NotStarted {
                 session,
@@ -1429,6 +1439,13 @@ mod tests {
         ) -> Result<Option<(u32, [u8; 8])>, maker_arm_transport::TransportError> {
             self.0.lock().unwrap().recv(timeout)
         }
+
+        fn listen(
+            &mut self,
+            window: Duration,
+        ) -> Result<Option<(u32, [u8; 8])>, maker_arm_transport::TransportError> {
+            self.0.lock().unwrap().listen(window)
+        }
     }
 
     /// A sim behind a 48 V supply the test can cut: while off, every send fails with ENOBUFS
@@ -1496,6 +1513,16 @@ mod tests {
                 }
                 f => Ok(f),
             }
+        }
+
+        fn listen(
+            &mut self,
+            window: Duration,
+        ) -> Result<Option<(u32, [u8; 8])>, maker_arm_transport::TransportError> {
+            if self.off.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            self.sim.lock().unwrap().listen(window)
         }
     }
 
@@ -1704,6 +1731,13 @@ mod tests {
             timeout: Duration,
         ) -> Result<Option<(u32, [u8; 8])>, maker_arm_transport::TransportError> {
             self.0.recv(timeout)
+        }
+
+        fn listen(
+            &mut self,
+            window: Duration,
+        ) -> Result<Option<(u32, [u8; 8])>, maker_arm_transport::TransportError> {
+            self.0.listen(window)
         }
 
         fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
@@ -2096,6 +2130,59 @@ mod tests {
         // At the start a dead daemon may have left motor 3 on, and it does not confirm off.
         let e = fail(true);
         assert!(e.torque && e.why.contains("; disable: "), "{}", e.why);
+    }
+
+    #[test]
+    fn an_arm_another_program_holds_is_never_swept() {
+        // Motor 2 is in run mode before the enable: a disable at the start would drop the arm
+        // that program holds, so the start disables nothing and claims torque.
+        let held = || {
+            let c = ArmConfig::maker_arm_v1();
+            let mut sim = SimArm::new(&c);
+            let f = maker_arm_protocol::mit::encode_enable(2);
+            sim.send(f.id, &f.data).unwrap();
+            Session::connect(Box::new(sim), c).unwrap()
+        };
+        for sweep in [false, true] {
+            let Err(e) = start(held(), tracking().unwrap(), None, sweep) else {
+                panic!("a held arm enabled");
+            };
+            assert!(e.torque);
+            assert!(
+                e.why.starts_with("enable: motors 2 are in run mode"),
+                "{}",
+                e.why
+            );
+            let mut s = e.session;
+            let sim = s.backend_as_sim().unwrap();
+            assert!(sim.enabled(2));
+            assert!((1..=7).all(|m| sim.disables(m) == 0 && sim.enables(m) == u32::from(m == 2)));
+        }
+    }
+
+    #[test]
+    fn a_bus_another_program_talks_on_is_never_swept() {
+        // Another program drives the arm when the enable comes: the start sends nothing at
+        // all and claims torque.
+        for sweep in [false, true] {
+            let c = ArmConfig::maker_arm_v1();
+            let mut s = Session::connect(Box::new(SimArm::new(&c)), c).unwrap();
+            let sim = s.backend_as_sim().unwrap();
+            sim.queue_overheard(0x003, [0x80, 0x00, 0x80, 0x01, 0x33, 0x19, 0x98, 0x00]);
+            let sent = sim.frames_sent();
+            let Err(e) = start(s, tracking().unwrap(), None, sweep) else {
+                panic!("enabled over another program");
+            };
+            assert!(e.torque);
+            assert!(
+                e.why
+                    .starts_with("enable: another program is talking on the bus"),
+                "{}",
+                e.why
+            );
+            let mut s = e.session;
+            assert_eq!(s.backend_as_sim().unwrap().frames_sent(), sent);
+        }
     }
 
     #[test]

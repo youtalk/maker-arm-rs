@@ -153,3 +153,34 @@ fn a_good_frame_after_a_rejected_one_still_arrives() {
     };
     assert_eq!(got, (id, data));
 }
+
+/// `listen` waits out its whole window on a quiet bus, and hears another
+/// socket's frame at once: CAN_RAW loops a frame back to every other socket
+/// on the interface, which is how one program overhears another.
+#[test]
+#[ignore = "needs vcan0"]
+fn listen_waits_on_a_quiet_bus_and_hears_another_socket() {
+    let _bus = bus();
+    let mut rx = SocketCanBackend::open("vcan0").expect("open rx");
+    let window = Duration::from_millis(300);
+    let started = Instant::now();
+    assert_eq!(rx.listen(window).expect("listen"), None);
+    let quiet = started.elapsed();
+    assert!(
+        quiet >= window && quiet < window + Duration::from_millis(200),
+        "a quiet listen took {quiet:?}"
+    );
+    // A socket never hears its own frames.
+    rx.send(0x001, &[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0xFB])
+        .expect("send");
+    assert_eq!(rx.listen(Duration::from_millis(50)).expect("listen"), None);
+    let mut tx = SocketCanBackend::open("vcan0").expect("open tx");
+    let (id, data) = (0x004, [0x80, 0x00, 0x80, 0x01, 0x33, 0x19, 0x98, 0x00]);
+    tx.send(id, &data).expect("send");
+    let started = Instant::now();
+    assert_eq!(
+        rx.listen(Duration::from_secs(2)).expect("listen"),
+        Some((id, data))
+    );
+    assert!(started.elapsed() < Duration::from_millis(500));
+}

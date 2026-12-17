@@ -163,6 +163,11 @@ impl CanBackend for ReplayBackend {
     fn recv(&mut self, _timeout: Duration) -> Result<Option<(u32, [u8; 8])>, TransportError> {
         Ok(self.frames.pop_front().map(|f| (f.id, f.data)))
     }
+
+    /// The log's frames are handed out by `recv` only.
+    fn listen(&mut self, _window: Duration) -> Result<Option<(u32, [u8; 8])>, TransportError> {
+        Ok(None)
+    }
 }
 
 #[cfg(test)]
