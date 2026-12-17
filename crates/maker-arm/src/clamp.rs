@@ -39,6 +39,24 @@ pub fn clamp_command(
     cmd: &[JointCommand],
     config: &ArmConfig,
 ) -> Result<(ArmCommand, bool), ClampError> {
+    clamp_command_open(cmd, config, &[])
+}
+
+/// [`clamp_command`] with the position window of each joint opened on one
+/// side: by `open[i]` rad past its upper limit when that is positive, past
+/// its lower limit when negative. A joint with no entry, 0 or a non-finite
+/// one keeps its limits.
+///
+/// After an enable the control loop opens each window as far as the pose
+/// the joint was measured at and closes it at `PULL_IN_SPEED`, so a joint
+/// that rested outside its limits is brought inside at that speed and not
+/// in one step. Whatever the caller passes, the window opens by at most
+/// `enable_limit_grace` past the limit itself: the poses an enable accepts.
+pub fn clamp_command_open(
+    cmd: &[JointCommand],
+    config: &ArmConfig,
+    open: &[f64],
+) -> Result<(ArmCommand, bool), ClampError> {
     if cmd.len() != config.joints.len() {
         return Err(ClampError::WrongLength {
             got: cmd.len(),
@@ -59,8 +77,15 @@ pub fn clamp_command(
                 return Err(ClampError::NonFinite { joint: i, field });
             }
         }
-        let lo = j.q_lo + config.limit_margin;
-        let hi = j.q_hi - config.limit_margin;
+        // The margin moves the window's edge inward, so an opening that
+        // reaches the grace past the limit is that much longer.
+        let most = config.enable_limit_grace + config.limit_margin.max(0.0);
+        let o = match open.get(i) {
+            Some(&o) if o.is_finite() => o.clamp(-most, most),
+            _ => 0.0,
+        };
+        let lo = j.q_lo + config.limit_margin + o.min(0.0);
+        let hi = j.q_hi - config.limit_margin + o.max(0.0);
         let g = JointCommand {
             pos: c.pos.clamp(lo, hi),
             vel: c.vel.clamp(-config.max_velocity, config.max_velocity),
@@ -149,6 +174,73 @@ mod tests {
         let (out, clamped) = clamp_command(&cmd, &c).unwrap();
         assert!(clamped);
         assert!((out[0].pos - (c.joints[0].q_hi - 0.1)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn an_open_window_passes_the_pose_it_was_opened_to_and_nothing_past_it() {
+        let c = ArmConfig::maker_arm_v1();
+        let (j2, j3) = (c.joints[1].clone(), c.joints[2].clone());
+        let mut cmd = zero_cmd(7);
+        cmd[1].pos = j2.q_hi + 0.07; // rests above its upper limit
+        cmd[2].pos = j3.q_lo - 0.04; // rests below its lower limit
+        cmd[3].pos = 0.0;
+        cmd[6].pos = -1.0;
+        let mut open = vec![0.0; 7];
+        open[1] = 0.07;
+        open[2] = -0.04;
+        let (out, clamped) = clamp_command_open(&cmd, &c, &open).unwrap();
+        assert!(!clamped);
+        assert_eq!(out[1].pos, cmd[1].pos);
+        assert_eq!(out[2].pos, cmd[2].pos);
+        // Past the opening: the edge of the opening, not the limit.
+        cmd[1].pos = j2.q_hi + 0.2;
+        cmd[2].pos = j3.q_lo - 0.2;
+        let (out, clamped) = clamp_command_open(&cmd, &c, &open).unwrap();
+        assert!(clamped);
+        assert!((out[1].pos - (j2.q_hi + 0.07)).abs() < 1e-12);
+        assert!((out[2].pos - (j3.q_lo - 0.04)).abs() < 1e-12);
+        // The other side of each window is the limit, as ever.
+        cmd[1].pos = j2.q_lo - 0.2;
+        cmd[2].pos = j3.q_hi + 0.2;
+        let (out, _) = clamp_command_open(&cmd, &c, &open).unwrap();
+        assert_eq!(out[1].pos, j2.q_lo);
+        assert_eq!(out[2].pos, j3.q_hi);
+    }
+
+    #[test]
+    fn a_closed_or_missing_opening_is_the_plain_clamp() {
+        let c = ArmConfig::maker_arm_v1();
+        let mut cmd = zero_cmd(7);
+        cmd[0].pos = 99.0;
+        cmd[1].pos = 99.0;
+        cmd[2].pos = -99.0;
+        cmd[6].pos = 0.0;
+        let plain = clamp_command(&cmd, &c).unwrap();
+        for open in [vec![], vec![0.0; 7], vec![f64::NAN; 7], vec![0.0; 2]] {
+            assert_eq!(clamp_command_open(&cmd, &c, &open).unwrap(), plain);
+        }
+    }
+
+    #[test]
+    fn an_opening_never_reaches_past_the_enable_grace() {
+        // Whatever the caller passes: the clamp alone keeps a command
+        // inside the poses an enable accepts.
+        let mut c = ArmConfig::maker_arm_v1();
+        let mut cmd = zero_cmd(7);
+        cmd[0].pos = 99.0;
+        cmd[1].pos = -99.0;
+        cmd[6].pos = -1.0;
+        let mut open = vec![0.0; 7];
+        open[0] = 50.0;
+        open[1] = f64::NEG_INFINITY; // not finite: no opening at all
+        let (out, _) = clamp_command_open(&cmd, &c, &open).unwrap();
+        assert!((out[0].pos - (c.joints[0].q_hi + c.enable_limit_grace)).abs() < 1e-12);
+        assert_eq!(out[1].pos, c.joints[1].q_lo);
+        // With a margin the window's edge sits inside the limit, and the
+        // opening still ends at the grace past the limit.
+        c.limit_margin = 0.1;
+        let (out, _) = clamp_command_open(&cmd, &c, &open).unwrap();
+        assert!((out[0].pos - (c.joints[0].q_hi + c.enable_limit_grace)).abs() < 1e-12);
     }
 
     #[test]

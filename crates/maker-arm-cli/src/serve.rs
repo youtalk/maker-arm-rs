@@ -12,8 +12,8 @@ use crate::telemetry::Recorder;
 use maker_arm::kinematics::ARM_DOF;
 use maker_arm::tracking::{Push, Row, TrackingController, TrackingShared, ROW};
 use maker_arm::{
-    clamp_command, ArmConfig, ArmState, FaultReason, JointCommand, LoopRt, RunningArm, Session,
-    SessionError, SimArm,
+    clamp_command_open, ArmConfig, ArmState, FaultReason, JointCommand, LoopRt, RunningArm,
+    Session, SessionError, SimArm,
 };
 use maker_arm_cli::files::{self, GripMap, Loaded, ServeOptions};
 use maker_arm_cli::wire::{self, ClientFrame, Mode, Op, Role, StateFrame, WireError};
@@ -241,19 +241,27 @@ impl Daemon {
         };
         // The loop pulls a joint that rests outside its limits to the clamped pose. Take that
         // pose as the jump reference, or the client's first command after the pull-in is refused.
-        let Some(row) = self.clamp_pose(snap.arm.motors.iter().map(|m| m.position)) else {
+        let measured = || snap.arm.motors.iter().map(|m| m.position);
+        let Some(row) = self.clamp_pose(measured(), &[]) else {
             return;
         };
-        if st.push(row) {
+        // The plan gets the pose inside the limit windows as the loop has them now. Just
+        // after an enable they are still open (`PULL_IN_SPEED`), and a row at the limit
+        // would take the joint there at the speed of the reference filter.
+        let Some(plan) = self.clamp_pose(measured(), &snap.open) else {
+            return;
+        };
+        if st.push(plan) {
             st.target.copy_from_slice(&row[..ARM_DOF]);
             st.active = true;
             st.mode = Mode::Holding;
         }
     }
 
-    /// `pos` (rad, one per motor) clamped into the limits as the loop's `clamp_command` clamps
-    /// it: a joint outside its limits goes to the limit. None for a non-finite value.
-    fn clamp_pose(&self, pos: impl Iterator<Item = f64>) -> Option<[f64; ROW]> {
+    /// `pos` (rad, one per motor) clamped into the limits as the loop's clamp clamps it: a
+    /// joint outside its limits goes to the limit, or with `open` (`Snapshot::open`) to the
+    /// edge of its limit window where that is still open. None for a non-finite value.
+    fn clamp_pose(&self, pos: impl Iterator<Item = f64>, open: &[f64]) -> Option<[f64; ROW]> {
         let pose: Vec<JointCommand> = pos
             .map(|pos| JointCommand {
                 pos,
@@ -263,7 +271,7 @@ impl Daemon {
                 tau: 0.0,
             })
             .collect();
-        let (clamped, _) = clamp_command(&pose, &self.config).ok()?;
+        let (clamped, _) = clamp_command_open(&pose, &self.config, open).ok()?;
         let mut row = [0.0; ROW];
         for (r, c) in row.iter_mut().zip(&clamped) {
             *r = c.pos;
@@ -279,7 +287,7 @@ impl Daemon {
         // client's first command is the measured pose, also of a joint that rests outside its
         // limits. A non-finite value fails the clamp. The gripper entry is the jaw in metres, so
         // its clamped value is not used.
-        let row = self.clamp_pose(q.iter().copied()).filter(|c| {
+        let row = self.clamp_pose(q.iter().copied(), &[]).filter(|c| {
             !c[..ARM_DOF]
                 .iter()
                 .zip(&st.target)
@@ -301,7 +309,13 @@ impl Daemon {
         };
         let measured = snap.arm.motors[ARM_DOF].position;
         row[ARM_DOF] = grip_target(self.grip.to_angle(q[ARM_DOF]), measured, self.grip_window);
-        if st.push(row) {
+        // The jump check and the count above and below go by the limits. The plan gets the
+        // command inside the limit windows as the loop has them now, as Activate's does.
+        let Some(mut plan) = self.clamp_pose(q.iter().copied(), &snap.open) else {
+            return;
+        };
+        plan[ARM_DOF] = row[ARM_DOF];
+        if st.push(plan) {
             // Counted here, as the loop no longer sees it outside the limits.
             if row[..ARM_DOF] != q[..ARM_DOF] {
                 st.clamped = st.clamped.saturating_add(1);
@@ -1390,6 +1404,7 @@ pub fn run(o: &ServeOptions, check: bool) -> Result<(), String> {
 mod tests {
     use super::*;
     use maker_arm::tracking::TrackingParams;
+    use maker_arm::PULL_IN_SPEED;
     use std::sync::atomic::AtomicU8;
 
     fn tracking() -> Result<TrackingController, String> {
@@ -1767,7 +1782,12 @@ mod tests {
         c.joints[1].q_hi = measured - 0.3 + c.limit_margin;
         let hi = measured - 0.3;
         assert!(hi > c.joints[1].q_lo + c.limit_margin);
-        let d = Daemon {
+        (daemon_of(real, arm, shared, c), hi)
+    }
+
+    /// A daemon with the limits of `c` on a loop past its first tick.
+    fn daemon_of(real: bool, arm: RunningArm, shared: Arc<TrackingShared>, c: ArmConfig) -> Daemon {
+        Daemon {
             config: c,
             state: Mutex::new(State {
                 arm: Some(arm),
@@ -1793,8 +1813,7 @@ mod tests {
             real,
             socket: PathBuf::new(),
             recover_after: Duration::ZERO,
-        };
-        (d, hi)
+        }
     }
 
     /// R27: Activate takes the measured pose clamped into the limits as the jump reference.
@@ -1850,6 +1869,54 @@ mod tests {
         q[1] = hi - 0.06;
         d.command(&mut st, &q);
         assert_eq!((st.mode, st.refused), (Mode::Refused, 1));
+    }
+
+    #[test]
+    fn an_activate_and_a_command_during_the_pull_in_do_not_speed_it_up() {
+        // The shoulder rests 0.3 rad past its limit, so the loop brings it inside over 1.5 s.
+        // Before, Activate and each command gave the plan a row at the limit, and the
+        // tracking controller took the joint there as fast as its reference filter allows.
+        let c = ArmConfig::maker_arm_v1();
+        let j2 = c.joints[1].clone();
+        let mut sim = SimArm::new(&c);
+        sim.set_position(j2.motor_id, j2.to_motor(j2.q_hi + 0.3));
+        let (arm, shared) = started_on(Box::new(sim), |_| {});
+        first_tick(
+            &arm,
+            &shared,
+            &AtomicBool::new(false),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let d = daemon_of(false, arm, shared, c.clone());
+        let mut st = d.lock();
+        d.activate(&mut st);
+        assert!(st.active);
+        // The jump reference is the pose clamped into the limits, as ever (R27).
+        assert!((st.target[1] - j2.q_hi).abs() < 1e-9, "{}", st.target[1]);
+        std::thread::sleep(Duration::from_millis(50));
+        // The client's first command is the measured pose: accepted, and counted as clamped.
+        let snap = st.arm.as_ref().and_then(RunningArm::snapshot).unwrap();
+        let mut q = [0.0; ROW];
+        for (q, m) in q.iter_mut().zip(&snap.arm.motors) {
+            *q = m.position;
+        }
+        assert!(q[1] - j2.q_hi > 0.2, "still far outside: {}", q[1]);
+        d.command(&mut st, &q);
+        assert_eq!((st.mode, st.refused, st.clamped), (Mode::Following, 0, 1));
+        assert!((st.target[1] - j2.q_hi).abs() < 1e-9, "{}", st.target[1]);
+        std::thread::sleep(Duration::from_millis(100));
+        let arm = st.arm.as_ref().unwrap();
+        let open = arm.snapshot().unwrap().open;
+        assert!(open[1] > 0.1, "the pull-in is still under way: {open:?}");
+        let (records, dropped) = arm.drain();
+        assert_eq!(dropped, 0);
+        assert!(records.len() > 20, "{} ticks", records.len());
+        let step = PULL_IN_SPEED / c.control_rate_hz;
+        for w in records.windows(2) {
+            let moved = (w[1].sent[1].pos - w[0].sent[1].pos).abs();
+            assert!(moved <= step + 1e-12, "tick {}: {moved} rad", w[1].tick);
+        }
     }
 
     #[test]
