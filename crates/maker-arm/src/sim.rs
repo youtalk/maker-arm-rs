@@ -2,8 +2,10 @@
 //! protocol, implementing `CanBackend`. It answers the frames the session
 //! sends: the non-clearing fault query with a fault status, every other
 //! command and every control frame with feedback, and parameter frames
-//! from a store (only where the firmware has parameter access). Test hooks
-//! inject faults, temperature, silence, mode and legacy firmware. Motion is
+//! from a store (only where the firmware has parameter access), on
+//! `0x300|id`/`0x400|id` or, as the Maker Arm Pro's firmware does, on the
+//! host id. Test hooks inject faults, temperature, silence, mode and legacy
+//! firmware. Motion is
 //! an ideal servo: an enabled motor snaps to the commanded position.
 //! Anything needing real dynamics belongs on the real arm (MA1), not here.
 
@@ -38,6 +40,9 @@ pub struct SimArm {
     /// Firmware with parameter access; legacy firmware also reports mode,
     /// fault flag and warning flag as 0.
     params_supported: bool,
+    /// Parameter replies go to the host id with no motor id, as on the
+    /// Maker Arm Pro's motors (`mit::parse_host_param_reply`).
+    param_replies_to_host: bool,
     replies: VecDeque<(u32, [u8; 8])>,
 }
 
@@ -74,6 +79,7 @@ impl SimArm {
         SimArm {
             motors,
             params_supported: true,
+            param_replies_to_host: false,
             replies: VecDeque::new(),
         }
     }
@@ -92,6 +98,10 @@ impl SimArm {
 
     pub fn set_params_supported(&mut self, on: bool) {
         self.params_supported = on;
+    }
+
+    pub fn set_param_replies_to_host(&mut self, on: bool) {
+        self.param_replies_to_host = on;
     }
 
     pub fn inject_fault(&mut self, motor_id: u8, word: u32) {
@@ -232,12 +242,16 @@ impl SimArm {
             return;
         };
         if !m.muted {
-            let f = mit::encode_param_reply(&mit::ParamReply {
-                motor_id: target,
-                index,
-                raw,
-                write,
-            });
+            let f = if self.param_replies_to_host {
+                mit::encode_host_param_reply(index, raw)
+            } else {
+                mit::encode_param_reply(&mit::ParamReply {
+                    motor_id: target,
+                    index,
+                    raw,
+                    write,
+                })
+            };
             self.replies.push_back((f.id, f.data));
         }
     }
@@ -454,6 +468,31 @@ mod tests {
         );
         assert_eq!(r.as_u32(), 4000);
         assert_eq!(sim.param_u8(2, param_index::RUN_MODE), Some(0));
+    }
+
+    #[test]
+    fn param_replies_can_go_to_the_host_id() {
+        // The Maker Arm Pro's firmware: index, two zero bytes, value, on the
+        // host id, with no motor id, for a write as for a read.
+        let c = ArmConfig::maker_arm_v1();
+        let mut sim = SimArm::new(&c);
+        sim.set_param_replies_to_host(true);
+        send(
+            &mut sim,
+            mit::encode_write_param(7, param_index::CAN_TIMEOUT, ParamValue::U32(10000)),
+        );
+        let ack = sim.recv(Duration::ZERO).unwrap().unwrap();
+        assert_eq!(
+            ack,
+            (0xFD, [0x28, 0x70, 0, 0, 0x10, 0x27, 0, 0]),
+            "write acknowledgement"
+        );
+        send(&mut sim, mit::encode_read_param(5, param_index::RUN_MODE));
+        let (id, data) = sim.recv(Duration::ZERO).unwrap().unwrap();
+        assert_eq!(
+            mit::parse_host_param_reply(id, &data, param_index::RUN_MODE).map(|r| r.raw),
+            Some([0; 4])
+        );
     }
 
     #[test]

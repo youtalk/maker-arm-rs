@@ -23,6 +23,12 @@
 //! an answer wait `REPLY_TIMEOUT`. A parameter frame to legacy firmware gets
 //! no reply: `read_param` still waits `PARAM_TIMEOUT` for one, because its
 //! silence is how the session tells that firmware apart.
+//!
+//! Some firmware (the Maker Arm Pro's, from maker-arm-sdk a8adf2c) answers a
+//! parameter frame on the host id with no motor id. Its first byte looks
+//! like one: a `RUN_MODE` reply reads as a fault status from motor 5. One
+//! parameter access is in flight at a time, so its reply is taken as that
+//! access's, and is never routed to a motor.
 
 use crate::clamp::ClampError;
 use crate::config::ArmConfig;
@@ -267,6 +273,8 @@ pub struct Session {
     watchdog_restore: Option<u32>,
     /// The MCU ids announced on extended id 0x7FFE since the last enable.
     power_ups: HashSet<u64>,
+    /// The index of the parameter read or write in flight (`with_param`).
+    awaited_param: Option<u16>,
 }
 
 impl std::fmt::Debug for Session {
@@ -326,6 +334,7 @@ impl Session {
             ramp: None,
             watchdog_restore: None,
             power_ups: HashSet::new(),
+            awaited_param: None,
         };
         let motor_ids: Vec<u8> = s.config.joints.iter().map(|j| j.motor_id).collect();
         for m in &motor_ids {
@@ -528,6 +537,15 @@ impl Session {
             self.power_ups.insert(u64::from_be_bytes(*data));
             return;
         }
+        // A parameter reply on the host id names no motor. Routed by its
+        // first byte, it would land on another motor as a fault status or
+        // feedback.
+        if self
+            .awaited_param
+            .is_some_and(|i| mit::parse_host_param_reply(id, data, i).is_some())
+        {
+            return;
+        }
         let Some(idx) = mit::reply_motor_id(id, data).and_then(|m| self.index_of(m)) else {
             let host = data[..6] == [0xFF; 6];
             if let Some(i) = u8::try_from(id).ok().and_then(|m| self.index_of(m)) {
@@ -570,26 +588,41 @@ impl Session {
         Ok(())
     }
 
+    /// Runs `f` as the one parameter access to `index` in flight. Meanwhile
+    /// `dispatch` drops a host-id parameter reply for `index`.
+    fn with_param<T>(
+        &mut self,
+        index: u16,
+        f: impl FnOnce(&mut Self) -> Result<T, SessionError>,
+    ) -> Result<T, SessionError> {
+        self.awaited_param = Some(index);
+        let r = f(self);
+        self.awaited_param = None;
+        r
+    }
+
     /// Sends a parameter read and waits for its reply; `None` when none
-    /// comes within `PARAM_TIMEOUT`.
+    /// comes within `PARAM_TIMEOUT`. The reply comes on `0x300|id`, or on
+    /// the host id with no motor id: this read is the only parameter access
+    /// in flight, so that reply is this motor's. The queue is drained
+    /// first, so a late reply to an earlier read cannot pass for this one.
     fn read_param(&mut self, motor_id: u8, index: u16) -> Result<Option<[u8; 4]>, SessionError> {
         let f = mit::encode_read_param(motor_id, index);
         let mut value = None;
-        self.exchange(f, PARAM_TIMEOUT, &mut |id, data| {
-            match mit::parse_frame(id, data, &p::RS00) {
-                Some(mit::Parsed::Param(r))
-                    if !r.write && r.motor_id == motor_id && r.index == index =>
-                {
-                    value = Some(r.raw);
-                }
-                _ => {}
-            }
-            value.is_some()
+        self.with_param(index, |s| {
+            s.drain()?;
+            s.exchange(f, PARAM_TIMEOUT, &mut |id, data| {
+                value = mit::param_read_value(id, data, motor_id, index);
+                value.is_some()
+            })
         })?;
         Ok(value)
     }
 
-    /// Writes a u32 parameter and reads it back `PARAM_SPACING` later.
+    /// Writes a u32 parameter and reads it back `PARAM_SPACING` later. A
+    /// write acknowledgement on the host id is dropped, unless it comes so
+    /// late that the read-back takes it: on the host id the two look the
+    /// same.
     fn write_param(
         &mut self,
         motor_id: u8,
@@ -597,7 +630,7 @@ impl Session {
         value: u32,
     ) -> Result<Option<u32>, SessionError> {
         let f = mit::encode_write_param(motor_id, index, p::ParamValue::U32(value));
-        self.exchange(f, PARAM_SPACING, &mut |_, _| false)?;
+        self.with_param(index, |s| s.exchange(f, PARAM_SPACING, &mut |_, _| false))?;
         Ok(self.read_param(motor_id, index)?.map(u32::from_le_bytes))
     }
 

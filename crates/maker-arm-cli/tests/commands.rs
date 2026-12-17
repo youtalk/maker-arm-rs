@@ -91,6 +91,23 @@ fn scan_shows_parameter_access_and_fault_text() {
 }
 
 #[test]
+fn scan_reads_parameter_replies_on_the_host_id() {
+    // The Maker Arm Pro's firmware answers on the host id with no motor id.
+    let c = ArmConfig::maker_arm_pro();
+    let mut sim = SimArm::new(&c);
+    sim.set_param_replies_to_host(true);
+    for r in scan(&mut sim, &c).expect("scan") {
+        assert!(r.present && r.params, "motor {}", r.motor_id);
+        assert_eq!(r.fault_word, 0);
+    }
+    let report = doctor(&mut sim, &c).expect("doctor");
+    for r in &report.rows {
+        assert_eq!(r.run_mode, Some(0), "motor {}", r.motor_id);
+    }
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+}
+
+#[test]
 fn doctor_warns_about_rs02_range_without_parameter_access() {
     let c = ArmConfig::maker_arm_v1();
     let mut sim = SimArm::new(&c);

@@ -4,9 +4,12 @@ Rust SDK for the MakerMods Maker Arm (RobStride QDD actuators over CAN),
 with Python bindings. The motors use the RobStride MIT protocol: standard
 11-bit CAN ids at 1 Mbit/s. This code follows the vendor SDK
 [maker-arm-sdk](https://github.com/makermods-robotics/maker-arm-sdk)
-(Apache-2.0) at commit `0245316`. The protocol layer is a Rust port of its
-`maker_arm/protocol.py`. Its golden vectors come from that commit, so the two
-agree byte for byte. See [NOTICE](NOTICE) for the attribution details.
+(Apache-2.0). The protocol layer is a Rust port of its `maker_arm/protocol.py`
+at commit `a8adf2c`, and its golden vectors come from that commit and from
+`0245316`, so the two agree byte for byte. The `maker_arm_v1` and
+`maker_arm_pro` profiles are its YAMLs at `a8adf2c`. The session layer
+follows its `arm.py` at `0245316`; later upstream changes to the session are
+not ported yet. See [NOTICE](NOTICE) for the attribution details.
 
 - `crates/maker-arm-protocol`: pure encode and decode of the RobStride MIT
   protocol, ported from `maker_arm/protocol.py`.
@@ -391,7 +394,7 @@ arm.stop()  # disable at once, with no ramp, and join; also aliased as arm.estop
 Joint-coordinate contract: joint coordinates are the vendor URDF's
 (`maker-arm-sdk/urdf/maker_arm/robot.urdf`), `link_002_joint`..`link_007_joint`
 = motor ids 1..6. `direction`/`offset` map motor to URDF coordinates. The profile's
-`q_lo`/`q_hi` are motor-frame values from the vendor YAML at 0245316. The default
+`q_lo`/`q_hi` are motor-frame values from the vendor YAML at a8adf2c. The default
 calibration above turns them into URDF coordinates.
 
 The gripper map follows the vendor. Angle 0 is closed, and the jaw opens toward negative angles. The default map is the vendor's two-point preview: closed at 0.006713 rad and fully open at -2.078984 rad.
