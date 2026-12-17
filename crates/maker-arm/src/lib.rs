@@ -17,11 +17,11 @@ pub mod sim;
 pub mod state;
 pub mod tracking;
 
-pub use clamp::{clamp_command, ClampError};
+pub use clamp::{clamp_command, clamp_command_open, ClampError};
 pub use config::{ArmConfig, GripperRules, JointConfig, MotorModel};
 pub use control_loop::{
     HoldHandle, LoopRt, RingWriter, RtError, RunningArm, Snapshot, StartError, TickOutcome,
-    TickRecord, TickRing, RELEASE_RAMP_S, RING_TICKS,
+    TickRecord, TickRing, PULL_IN_SPEED, RELEASE_RAMP_S, RING_TICKS,
 };
 pub use controller::{Controller, HoldController};
 pub use health::{FaultReason, HealthMonitor};

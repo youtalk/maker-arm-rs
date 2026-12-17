@@ -1,6 +1,7 @@
 use maker_arm::{
     ArmCommand, ArmConfig, ArmState, Controller, FaultReason, HoldController, JointCommand, LoopRt,
-    RtError, RunningArm, Session, SessionError, SessionState, SimArm, RELEASE_RAMP_S,
+    RtError, RunningArm, Session, SessionError, SessionState, SimArm, PULL_IN_SPEED,
+    RELEASE_RAMP_S,
 };
 use maker_arm_protocol::{mit, RS00};
 use maker_arm_transport::{CanBackend, TransportError};
@@ -1488,6 +1489,236 @@ fn a_gripper_released_on_its_own_fault_gets_no_ramp_frames() {
         assert!(resent >= 15, "{resent} gripper disables in the ramp");
         assert!(!g.sim.enabled(7) && (1..=6).all(|m| g.sim.enabled(m)));
     }
+    let (_, res) = running.stop_and_disable();
+    res.expect("every motor confirmed off");
+}
+
+/// How far past a limit the v1 arm rests when released, per joint (rad), positive past the
+/// upper limit: the shoulder, the elbow and the gripper as measured on 2026-12-17.
+const REST_PAST: [f64; 7] = [0.0, 0.0714, -0.0403, 0.0, 0.0, 0.0, 0.0054];
+
+/// The limit joint `i` rests past.
+fn rest_limit(c: &ArmConfig, i: usize) -> f64 {
+    if REST_PAST[i] > 0.0 {
+        c.joints[i].q_hi
+    } else {
+        c.joints[i].q_lo
+    }
+}
+
+/// `sim` with every joint of `REST_PAST` that far past its limit.
+fn put_to_rest(sim: &mut SimArm, c: &ArmConfig) {
+    for (i, j) in c.joints.iter().enumerate() {
+        if REST_PAST[i] != 0.0 {
+            sim.set_position(j.motor_id, j.to_motor(rest_limit(c, i) + REST_PAST[i]));
+        }
+    }
+}
+
+/// The feedback's position resolution (16 bits over 8 pi), rounded up.
+const RESOLUTION: f64 = 4e-4;
+
+#[test]
+fn an_enable_from_rest_brings_the_joints_inside_at_the_pull_in_speed() {
+    // Before, the clamp moved the first command of a joint that rested past its limit to
+    // the limit: one step at full kp. On the v1 arm the shoulder then went 0.071 rad at up
+    // to 2.2 rad/s.
+    let c = fast(ArmConfig::maker_arm_v1());
+    let mut sim = SimArm::new(&c);
+    put_to_rest(&mut sim, &c);
+    let mut s = Session::connect(Box::new(sim), c.clone()).expect("connect");
+    assert!(
+        s.open_limits().is_empty(),
+        "nothing is open before an enable"
+    );
+    s.enable().expect("enable");
+    let q0 = s.positions();
+    for (i, (o, past)) in s.open_limits().iter().zip(&REST_PAST).enumerate() {
+        assert!((o - past).abs() < RESOLUTION, "joint {i}: open by {o}");
+    }
+    let step = PULL_IN_SPEED / c.control_rate_hz;
+    let mut hold = HoldController::from_config(&c);
+    let mut last = q0.clone();
+    // The longest way in, and a few ticks more.
+    let ticks = (0.0714 / step).ceil() as usize + 5;
+    for k in 0..ticks {
+        let out = s.tick(&mut hold).expect("tick");
+        assert!(out.fault.is_none());
+        let sent = out.record.expect("a record").sent;
+        for i in 0..7 {
+            assert_eq!(sent[i].kp, c.joints[i].kp, "tick {k} joint {i}");
+            if REST_PAST[i] == 0.0 {
+                assert_eq!(
+                    sent[i].pos, q0[i],
+                    "tick {k}: joint {i} is inside its limits"
+                );
+                continue;
+            }
+            // The first command is the measured pose. Every later one is one step closer to
+            // the limit, and none goes past it.
+            let moved = (sent[i].pos - last[i]).abs();
+            let left = (last[i] - rest_limit(&c, i)).abs();
+            let due = if k == 0 { 0.0 } else { step.min(left) };
+            assert!(
+                (moved - due).abs() < 1e-12,
+                "tick {k} joint {i}: moved {moved}"
+            );
+            last[i] = sent[i].pos;
+        }
+        if k == 0 {
+            // The sim is an ideal servo: one step to the limit would show here.
+            for (i, (q, was)) in s.positions().iter().zip(&q0).enumerate() {
+                assert!(
+                    (q - was).abs() < RESOLUTION,
+                    "joint {i} moved at the enable"
+                );
+            }
+        }
+    }
+    assert!(s.open_limits().iter().all(|&o| o == 0.0));
+    let q = s.positions();
+    for i in [1, 2, 6] {
+        assert_eq!(last[i], rest_limit(&c, i));
+        assert!((q[i] - rest_limit(&c, i)).abs() < RESOLUTION);
+    }
+}
+
+#[test]
+fn an_enable_inside_the_limits_opens_nothing() {
+    let c = fast(ArmConfig::maker_arm_v1());
+    let mut s = enabled_session(&c);
+    assert_eq!(s.open_limits(), [0.0; 7]);
+    // A controller that goes past a limit is clamped to the limit, as ever.
+    let mut targets = s.positions();
+    targets[1] = c.joints[1].q_hi + 0.2;
+    let mut go = GoTo::new(&c, targets);
+    let out = s.tick(&mut go).expect("tick");
+    assert!(out.clamped);
+    assert_eq!(out.record.unwrap().sent[1].pos, c.joints[1].q_hi);
+}
+
+#[test]
+fn a_fault_during_the_pull_in_holds_without_a_step() {
+    let c = fast(ArmConfig::maker_arm_v1());
+    let mut sim = SimArm::new(&c);
+    put_to_rest(&mut sim, &c);
+    let mut s = Session::connect(Box::new(sim), c.clone()).expect("connect");
+    s.enable().expect("enable");
+    let step = PULL_IN_SPEED / c.control_rate_hz;
+    let mut hold = HoldController::from_config(&c);
+    let mut last: Option<Vec<f64>> = None;
+    for k in 0..100 {
+        if k == 10 {
+            s.backend_as_sim().unwrap().inject_fault(5, 0x21);
+        }
+        let out = s.tick(&mut hold).expect("tick");
+        let pos: Vec<f64> = out
+            .record
+            .expect("a record")
+            .sent
+            .iter()
+            .map(|c| c.pos)
+            .collect();
+        if let Some(last) = &last {
+            // The fault hold targets the measured pose, and that goes through the same
+            // window: no command is more than one step from the one before.
+            for i in 0..7 {
+                assert!(
+                    (pos[i] - last[i]).abs() <= step + 1e-12,
+                    "tick {k} joint {i}: {} -> {}",
+                    last[i],
+                    pos[i]
+                );
+            }
+        }
+        last = Some(pos);
+    }
+    assert_eq!(s.state(), SessionState::Fault);
+    // The hold has brought the joints inside too.
+    let last = last.unwrap();
+    for i in [1, 2, 6] {
+        assert_eq!(last[i], rest_limit(&c, i));
+    }
+}
+
+#[test]
+fn a_disable_closes_the_windows_and_the_next_enable_opens_them_from_the_new_pose() {
+    let c = fast(ArmConfig::maker_arm_v1());
+    let mut sim = SimArm::new(&c);
+    put_to_rest(&mut sim, &c);
+    let mut s = Session::connect(Box::new(sim), c.clone()).expect("connect");
+    s.enable().expect("enable");
+    let mut hold = HoldController::from_config(&c);
+    for _ in 0..10 {
+        s.tick(&mut hold).expect("tick");
+    }
+    assert!(s.open_limits()[1] > 0.05, "still on its way in");
+    s.disable().expect("disable");
+    assert!(s.open_limits().is_empty());
+    // Released, the shoulder sinks back onto its support, less far than before.
+    let j2 = c.joints[1].clone();
+    s.backend_as_sim()
+        .unwrap()
+        .set_position(j2.motor_id, j2.to_motor(j2.q_hi + 0.03));
+    s.enable().expect("enable again");
+    let open = s.open_limits().to_vec();
+    assert!((open[1] - 0.03).abs() < RESOLUTION, "{open:?}");
+    // The elbow was 9 steps into its way in (the first of the 10 commands was the measured
+    // pose), and the sim kept it there.
+    let step = PULL_IN_SPEED / c.control_rate_hz;
+    let elbow = REST_PAST[2] + 9.0 * step;
+    assert!((open[2] - elbow).abs() < RESOLUTION, "{open:?}");
+    let q0 = s.positions();
+    let mut hold = HoldController::from_config(&c);
+    let sent = s.tick(&mut hold).expect("tick").record.unwrap().sent;
+    assert!((sent[1].pos - q0[1]).abs() < 1e-12);
+    assert!((sent[2].pos - q0[2]).abs() < 1e-12);
+}
+
+#[test]
+fn a_release_during_the_pull_in_ramps_down_without_a_step() {
+    let c = fast(ArmConfig::maker_arm_v1());
+    let mut sim = SimArm::new(&c);
+    put_to_rest(&mut sim, &c);
+    let mut s = Session::connect(Box::new(sim), c.clone()).expect("connect");
+    s.enable().expect("enable");
+    let running = s
+        .start(Box::new(HoldController::from_config(&c)), None)
+        .expect("start");
+    wait_for("first tick", || running.snapshot().is_some());
+    // The snapshot shows how far the windows are open: 7 entries, the shoulder's the longest.
+    let open = running.snapshot().unwrap().open;
+    assert_eq!(open.len(), 7);
+    assert!(open[1] > 0.0 && open[2] < 0.0 && open[0] == 0.0, "{open:?}");
+    running.ramp_down();
+    wait_for("end of the ramp", || running.loop_finished());
+    assert!(running.ramp_done());
+    let (records, dropped) = running.drain();
+    assert_eq!(dropped, 0);
+    let step = PULL_IN_SPEED / c.control_rate_hz;
+    // The first command is the pose the first tick measured.
+    let first = &records[0];
+    for i in 0..7 {
+        let off = (first.sent[i].pos - first.motors[i].position).abs();
+        assert!(off < 1e-12, "joint {i}: {off} rad from the measured pose");
+    }
+    for w in records.windows(2) {
+        for i in 0..7 {
+            let moved = (w[1].sent[i].pos - w[0].sent[i].pos).abs();
+            assert!(
+                moved <= step + 1e-12,
+                "tick {} joint {i}: {moved}",
+                w[1].tick
+            );
+        }
+    }
+    // The ramp's position target is the last command, and the windows went on closing.
+    let last = &records.last().unwrap().sent;
+    for i in [1, 2, 6] {
+        assert_eq!(last[i].pos, rest_limit(&c, i));
+        assert_eq!(last[i].kp, 0.0);
+    }
+    assert_eq!(running.snapshot().unwrap().open, [0.0; 7]);
     let (_, res) = running.stop_and_disable();
     res.expect("every motor confirmed off");
 }

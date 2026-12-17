@@ -6,7 +6,7 @@
 //! that faulted itself is released instead of held. A release ramps the
 //! torque down inside the loop before the checked disable (ruling R36).
 
-use crate::clamp::clamp_command;
+use crate::clamp::clamp_command_open;
 use crate::controller::{Controller, HoldController};
 use crate::health::FaultReason;
 use crate::session::{Session, SessionError, SessionState};
@@ -56,6 +56,16 @@ const LATER_FAULTS_MAX: usize = 100;
 /// A release ramps `kp` and the feed-forward torque down to 0 over this long before the
 /// checked disable, so a joint that rests above its stop does not fall onto it (ruling R36).
 pub const RELEASE_RAMP_S: f64 = 2.0; // INITIAL: the owner checks the forearm's fold on the real arm
+
+/// After an enable, a joint that was measured outside its limits is brought inside at this
+/// speed (rad/s). A released arm rests on its supports, which for the shoulder and the elbow
+/// is up to 0.07 rad past a limit. The limit window of such a joint opens as far as the pose
+/// measured at the enable and closes at this speed (`clamp_command_open`), so the first
+/// command is the pose the joint is in. Before, the clamp moved that command to the limit in
+/// one step at full `kp`: on the v1 arm the shoulder went 0.071 rad at up to 2.2 rad/s and the
+/// elbow 0.040 rad at up to 0.96 rad/s (2026-12-17). The vendor's `enable(speed=)` caps the
+/// same motion (maker-arm-sdk a8adf2c).
+pub const PULL_IN_SPEED: f64 = 0.2; // INITIAL: the owner judges the motion on the real arm
 
 /// `LoopShared::ramp`. No release asked.
 const RAMP_OFF: u8 = 0;
@@ -354,15 +364,17 @@ impl Session {
             let mut hold = HoldController::with_targets(self.config(), targets);
             hold.tau = self.gravity.clone();
             // The hold target is the pose the arm was measured at, but it
-            // still goes through `clamp_command` like any other command,
-            // and the clamp pulls it back inside `q_lo..q_hi`. A pose that
+            // still goes through the clamp like any other command, and
+            // the clamp pulls it back inside `q_lo..q_hi`. A pose that
             // was legally outside the soft limits at fault time (enable
             // accepts up to `enable_limit_grace` = 0.35 rad beyond them)
-            // therefore MOVES up to that much when the hold engages:
+            // therefore MOVES up to that much while the arm holds:
             // "hold" means "hold the nearest in-limit pose", not "freeze
             // exactly here". Deliberate -- the clamp is the single
             // enforcement point and must not be bypassed on the fault
             // path -- but it is operator-visible motion during a fault.
+            // It is no step: the joint's limit window is still open as
+            // far as that pose and keeps closing at `PULL_IN_SPEED`.
             self.fault_hold = Some(hold);
             self.fault = Some(reason);
             self.set_state(SessionState::Fault);
@@ -475,7 +487,9 @@ impl Session {
             controller.update(&snapshot, dt)
         };
 
-        let (mut cmd, clamped) = match clamp_command(&raw_cmd, &cfg) {
+        // The limit windows as this tick finds them: on the first tick after an enable, open
+        // as far as the measured pose.
+        let (mut cmd, clamped) = match clamp_command_open(&raw_cmd, &cfg, &self.open) {
             Ok(x) => x,
             Err(e) => {
                 // A bad command from a controller is a fault, not a crash:
@@ -498,7 +512,7 @@ impl Session {
                     .as_mut()
                     .expect("holding")
                     .update(&snapshot, dt);
-                clamp_command(&hold_cmd, &cfg)?
+                clamp_command_open(&hold_cmd, &cfg, &self.open)?
             }
         };
 
@@ -521,11 +535,13 @@ impl Session {
                 .as_mut()
                 .expect("holding")
                 .update(&snapshot, dt);
-            let (hold_cmd, _) = clamp_command(&hold_cmd, &cfg)?;
+            let (hold_cmd, _) = clamp_command_open(&hold_cmd, &cfg, &self.open)?;
             // The hold target is the arm's own MEASURED pose, decoded
             // from the motor frame and then clamped into limits that
-            // connect verified are mappable, so this second attempt
-            // cannot be refused again. If some future change makes it
+            // connect verified are mappable, or into a window that is
+            // open no further than a pose measured at the enable, so
+            // this second attempt cannot be refused again. If some future
+            // change makes it
             // possible anyway, nothing goes out this tick and the motors
             // keep their last frame. Do not count on a motor watchdog:
             // on firmware without parameter access no motor has one.
@@ -542,6 +558,12 @@ impl Session {
                 .collect();
         }
         self.sent.clone_from(&cmd);
+        // The windows close by the nominal period, as the release ramp counts ticks: a late
+        // tick only makes the pull-in slower.
+        let step = PULL_IN_SPEED * dt;
+        for o in &mut self.open {
+            *o -= o.clamp(-step, step);
+        }
         self.poll_fault()?;
         // The waits already dispatched each motor's reply. Drain what came
         // late too: a caller reading `arm_state()` right after `tick()`
@@ -743,6 +765,7 @@ impl Session {
                     fault: self.fault.clone(),
                     later_faults: self.later_faults.clone(),
                     arm: self.arm_state(),
+                    open: self.open.clone(),
                 };
                 unpublished = match sh.snapshot.try_lock() {
                     Ok(mut out) => {
@@ -845,6 +868,8 @@ pub struct Snapshot {
     /// `Session::later_faults`.
     pub later_faults: Vec<FaultReason>,
     pub arm: ArmState,
+    /// `Session::open_limits` after this tick.
+    pub open: Vec<f64>,
 }
 
 pub struct RunningArm {
@@ -1008,6 +1033,7 @@ impl Drop for RunningArm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clamp::clamp_command;
     use crate::{ArmConfig, SimArm};
 
     #[test]

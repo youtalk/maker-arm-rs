@@ -326,6 +326,12 @@ pub struct Session {
     pub(crate) gravity: Vec<f64>,
     /// The last command sent, after the clamp: the release ramp starts from it.
     pub(crate) sent: ArmCommand,
+    /// How far each joint's limit window is still open past its limit (rad):
+    /// past the upper limit when positive, past the lower when negative
+    /// (`clamp_command_open`). An enable opens each window as far as the
+    /// pose it measured, and every tick closes it by `PULL_IN_SPEED`. Empty
+    /// while disabled.
+    pub(crate) open: Vec<f64>,
     /// The release ramp, from the tick it starts after to the end of the loop.
     pub(crate) ramp: Option<Ramp>,
     /// The gripper's CAN_TIMEOUT from before enable, kept for the restore.
@@ -434,6 +440,7 @@ impl Session {
             grip_sent: None,
             gravity: Vec::new(),
             sent: Vec::new(),
+            open: Vec::new(),
             ramp: None,
             watchdog_restore: None,
             power_ups: HashSet::new(),
@@ -856,12 +863,43 @@ impl Session {
         self.gravity.clear();
         self.sent.clear();
         self.ramp = None;
+        self.open = self.measured_past_limits();
         self.health = HealthMonitor::new(&self.config);
         for slot in &mut self.slots {
             slot.state.restarted = false;
         }
         self.power_ups.clear();
         Ok(())
+    }
+
+    /// How far each joint's last measured position lies past the window the
+    /// clamp keeps commands in (rad): positive past the upper edge, negative
+    /// past the lower, 0 inside. A released arm rests on its supports, which
+    /// for some joints is just past a limit, inside `enable_limit_grace`.
+    fn measured_past_limits(&self) -> Vec<f64> {
+        let margin = self.config.limit_margin;
+        self.config
+            .joints
+            .iter()
+            .zip(&self.slots)
+            .map(|(j, slot)| {
+                let q = slot.state.position;
+                let (lo, hi) = (j.q_lo + margin, j.q_hi - margin);
+                if q.is_finite() && lo <= hi {
+                    q - q.clamp(lo, hi)
+                } else {
+                    0.0
+                }
+            })
+            .collect()
+    }
+
+    /// How far each joint's limit window is still open past its limit (rad),
+    /// positive past the upper limit and negative past the lower: what is
+    /// left of the pull-in after an enable. All 0 once every joint is inside
+    /// its limits, and empty while disabled.
+    pub fn open_limits(&self) -> &[f64] {
+        &self.open
     }
 
     /// Refuses an arm that another program holds through a motor in run
@@ -1030,6 +1068,7 @@ impl Session {
         self.later_faults.clear();
         self.fault_hold = None;
         self.release_sent = None;
+        self.open.clear();
         self.health = HealthMonitor::new(&self.config);
         if !unconfirmed.is_empty() {
             // It names every motor that may still hold torque, so it wins.
