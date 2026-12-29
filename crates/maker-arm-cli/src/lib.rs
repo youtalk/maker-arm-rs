@@ -13,7 +13,8 @@ pub mod plan;
 pub mod ripple;
 pub mod runlog;
 pub mod sweep;
-pub mod wire;
+
+pub use maker_arm::wire;
 
 use maker_arm::{ArmConfig, JointConfig, MotorModel, SessionError};
 use maker_arm_protocol::{self as p, mit};

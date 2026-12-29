@@ -11,27 +11,24 @@
 //! daemon, the end of the input at a prompt and a signal. On every path after Activate it
 //! sends Deactivate, so the daemon holds the last row.
 
-use crate::serve::{self, log, mode_name, say, JUMP_MAX_RAD};
+use crate::serve::{self, log, say};
 use crate::telemetry::unix_ns;
+use maker_arm::client::{Link, JUMP_MAX_RAD, PERIOD};
 use maker_arm_cli::files::profile_from_json;
 use maker_arm_cli::plan::{self, Segment};
-use maker_arm_cli::wire::{self, ClientFrame, Mode, Op, Role, StateFrame, WireError};
+use maker_arm_cli::wire::{Mode, StateFrame};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 pub(crate) const START_TEMP_C: f64 = 45.0; // INITIAL: the lab's MS5 daemon amendment
 pub(crate) const STOP_TEMP_C: f64 = 60.0; // INITIAL: the lab's MS5 daemon amendment
 const MARKS_SCHEMA: &str = "maker-arm/marks/1";
 /// One command per period: `plan::SEND_EVERY` rows of `plan::DT`.
-const PERIOD_NS: u64 = 10_000_000;
-const PERIOD: Duration = Duration::from_nanos(PERIOD_NS);
-/// A reply that does not come within this cuts the run.
-const REPLY_TIMEOUT: Duration = Duration::from_millis(500);
+const PERIOD_NS: u64 = PERIOD.as_nanos() as u64;
 /// s: a walk ends with this long at its target, outside its mark (`daemon_run.SETTLE_S`).
 const SETTLE_S: f64 = 0.5;
 /// rad: a measured pose further than this from `--home` is refused.
@@ -222,100 +219,12 @@ impl Marks {
     }
 }
 
-/// The command connection.
-struct Link {
-    stream: UnixStream,
-    seq: u32,
-    /// Activate was sent and no Deactivate since.
-    active: bool,
-}
-
-fn reply_error(e: WireError) -> String {
-    match e {
-        WireError::Io(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-            ) =>
-        {
-            format!("no reply within {REPLY_TIMEOUT:?}")
-        }
-        WireError::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-            "the daemon closed the connection".into()
-        }
-        e => format!("the daemon's reply: {e}"),
-    }
-}
-
-impl Link {
-    fn connect(socket: &Path) -> Result<Link, String> {
-        let stream = serve::connect(socket, Role::Command)?;
-        stream
-            .set_read_timeout(Some(REPLY_TIMEOUT))
-            .map_err(|e| e.to_string())?;
-        Ok(Link {
-            stream,
-            seq: 0,
-            active: false,
-        })
-    }
-
-    /// Sends `f`, whose seq is `self.seq`, and reads the reply to it. One late reply to an
-    /// earlier frame, after a timeout, is skipped.
-    fn exchange(&mut self, f: &ClientFrame) -> Result<StateFrame, String> {
-        self.stream
-            .write_all(&wire::encode_client(f))
-            .map_err(|e| format!("the socket: {e}"))?;
-        for _ in 0..2 {
-            let s = wire::read_state(&mut self.stream).map_err(reply_error)?;
-            if s.seq == self.seq {
-                return Ok(s);
-            }
-        }
-        Err("the daemon's replies answer other frames".into())
-    }
-
-    fn control(&mut self, op: Op) -> Result<StateFrame, String> {
-        self.seq = self.seq.wrapping_add(1);
-        self.exchange(&ClientFrame::Control { seq: self.seq, op })
-    }
-
-    fn command(&mut self, q: [f64; 7]) -> Result<StateFrame, String> {
-        self.seq = self.seq.wrapping_add(1);
-        self.exchange(&ClientFrame::Command { seq: self.seq, q })
-    }
-
-    fn activate(&mut self) -> Result<StateFrame, String> {
-        // Set first: a lost reply does not mean the daemon did not activate.
-        self.active = true;
-        self.control(Op::Activate)
-    }
-
-    /// The exit step on every path after Activate: Deactivate, so the daemon holds the last
-    /// row in a clean state. Before Activate and after the first call it does nothing. `run`
-    /// calls it, and the drop calls it again for a panic.
-    fn deactivate(&mut self) -> Result<(), String> {
-        if !std::mem::take(&mut self.active) {
-            return Ok(());
-        }
-        let s = self.control(Op::Deactivate)?;
-        if s.mode != Mode::Holding {
-            return Err(format!(
-                "the daemon answered the Deactivate with {}",
-                mode_name(s.mode)
-            ));
-        }
+/// The exit step on every path after Activate (`Link::deactivate`).
+fn deactivate(link: &mut Link) -> Result<(), String> {
+    if link.deactivate()?.is_some() {
         say("deactivated: the daemon holds the last row");
-        Ok(())
     }
-}
-
-impl Drop for Link {
-    fn drop(&mut self) {
-        if let Err(e) = self.deactivate() {
-            log(&format!("Deactivate: {e}"));
-        }
-    }
+    Ok(())
 }
 
 /// The sender: one Command per `PERIOD` from Activate on, each at its absolute deadline.
@@ -374,7 +283,7 @@ impl Feed<'_> {
         if !matches!(s.mode, Mode::Following | Mode::Holding) {
             return Err(cut(
                 "daemon",
-                format!("mode {}, fault {}", mode_name(s.mode), s.fault),
+                format!("mode {}, fault {}", s.mode.name(), s.fault),
             ));
         }
         let hot = hottest(&s.temp);
@@ -418,7 +327,7 @@ impl Feed<'_> {
                 "daemon",
                 format!(
                     "the daemon did not take the first command: mode {}",
-                    mode_name(s.mode)
+                    s.mode.name()
                 ),
             ));
         }
@@ -597,12 +506,12 @@ pub fn run(o: &Options) -> Result<(), String> {
     let socket = serve::socket_path(&o.interface, o.socket.as_deref());
     let mut link = Link::connect(&socket).map_err(|e| format!("daemon: {e}"))?;
     let now = link
-        .control(Op::Poll)
+        .poll()
         .map_err(|e| format!("daemon: {e}; is another command client connected?"))?;
     if !matches!(now.mode, Mode::Following | Mode::Holding) {
         return Err(format!(
             "daemon: mode {}: enable the arm first",
-            mode_name(now.mode)
+            now.mode.name()
         ));
     }
     let hot = hottest(&now.temp);
@@ -673,7 +582,7 @@ pub fn run(o: &Options) -> Result<(), String> {
             Err(c)
         }
     };
-    let closed = link.deactivate();
+    let closed = deactivate(&mut link);
     let whole = format!("{} whole segments in {}", marks.count(), o.marks.display());
     match (played, closed) {
         (Ok(()), Ok(())) => {

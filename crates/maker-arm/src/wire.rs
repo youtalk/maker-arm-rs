@@ -39,6 +39,18 @@ pub enum Mode {
     Released = 4,
 }
 
+impl Mode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::Holding => "holding",
+            Mode::Following => "following",
+            Mode::Refused => "refused",
+            Mode::Fault => "fault",
+            Mode::Released => "released",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ClientFrame {
     Hello(Role),

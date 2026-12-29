@@ -82,7 +82,7 @@ maturin develop && python -m pytest tests/ -v
 
 ## Daemon
 
-`maker-arm-cli serve` is a resident daemon. It owns the CAN bus and the tracking loop. One command client sends targets over a Unix socket: the ROS 2 driver of [maker_arm_ros2](https://github.com/youtalk/maker_arm_ros2), or `maker-arm-cli run` (see [Run a plan](#run-a-plan)). The daemon holds the arm when that client stops.
+`maker-arm-cli serve` is a resident daemon. It owns the CAN bus and the tracking loop. One command client sends targets over a Unix socket: the ROS 2 driver of [maker_arm_ros2](https://github.com/youtalk/maker_arm_ros2), `maker-arm-cli run` (see [Run a plan](#run-a-plan)), or a Python program (see [Stream targets from Python](#stream-targets-from-python)). The daemon holds the arm when that client stops.
 
 Install it on Ubuntu 24.04. The apt Rust 1.85 is enough.
 
@@ -223,6 +223,26 @@ The jaw gets one value in every command: `--jaw`, the position of one jaw in met
 - You press Ctrl-C.
 
 After every cut but the temperature cut, the arm holds where it is. `run` always sends Deactivate before it leaves, so the daemon holds the last pose and the next `run` can start.
+
+### Stream targets from Python
+
+`maker_arm_rs.DaemonClient` is a command client for a program that makes its targets as it goes, for example a policy. Use it instead of `maker_arm_rs.Arm` on a real arm: the daemon has the joint signs, zeros and limits of your calibration in its profile, and it holds the arm if the program dies.
+
+```python
+import maker_arm_rs
+
+arm = maker_arm_rs.DaemonClient("can0")  # or socket=PATH; max_speed=4.0 rad/s
+arm.snapshot()       # mode, positions, velocities, torques, temperatures, fault, error, ...
+arm.activate()       # the stream starts at the measured pose
+now = arm.now()      # the daemon's loop clock, None if the daemon does not answer
+arm.push(now + 0.033, 0.033, [[q1, q2, q3, q4, q5, q6, jaw]])  # rad, and one jaw in m
+arm.deactivate()     # the daemon holds the last row
+```
+
+- A thread sends one command every 10 ms, interpolated between the rows, and repeats the last row when the plan ran out. A busy Python program does not interrupt it.
+- No joint of the stream moves faster than `max_speed`. The daemon refuses a command more than 0.05 rad from the last one (5 rad/s), and this limit keeps the stream under it. A far target is thus approached at `max_speed`. `slowed` in the snapshot counts the commands that the limit changed.
+- If the daemon refuses a row, faults, is released or stops answering, the stream ends. `error` in the snapshot names the reason, and `push` raises it.
+- The client never enables and never releases the motors, and it does not watch the temperatures: read them from the snapshot.
 
 ## Identify and tune from recorded runs
 
