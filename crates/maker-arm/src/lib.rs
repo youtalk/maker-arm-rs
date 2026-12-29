@@ -5,6 +5,7 @@
 //! controllers, Rust or Python, never bypass it.
 
 pub mod clamp;
+pub mod client;
 pub mod config;
 pub mod control_loop;
 pub mod controller;
@@ -16,6 +17,7 @@ pub mod session;
 pub mod sim;
 pub mod state;
 pub mod tracking;
+pub mod wire;
 
 pub use clamp::{clamp_command, clamp_command_open, ClampError};
 pub use config::{ArmConfig, GripperRules, JointConfig, MotorModel};

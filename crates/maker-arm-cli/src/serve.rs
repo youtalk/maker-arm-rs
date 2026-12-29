@@ -9,6 +9,7 @@
 //! and answered for `RECOVER`, the daemon disables and is released by itself. It never enables by itself.
 
 use crate::telemetry::Recorder;
+use maker_arm::client::{self, connect, JUMP_MAX_RAD, LEAD_S};
 use maker_arm::kinematics::ARM_DOF;
 use maker_arm::tracking::{Push, Row, TrackingController, TrackingShared, ROW};
 use maker_arm::{
@@ -26,12 +27,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
-/// Each command is due this far ahead on the loop clock.
-const LEAD_S: f64 = 0.02; // INITIAL: V2 checks the tracking lag
 /// A Following client silent this long is reported as Holding.
 const STREAM_TIMEOUT_S: f64 = 0.1; // INITIAL: spec section 6.1
-/// An arm joint further than this from the last accepted target, after the clamp, is refused.
-pub(crate) const JUMP_MAX_RAD: f64 = 0.05; // INITIAL: 5 rad/s at 100 Hz, the clamp's max_velocity
 /// The gripper target leads the measured angle by at most this spring torque, closing only.
 /// The vendor SDK (`maker_arm/gripper.py`) caps the closing side at `max(1, 2 x hold)` Nm,
 /// with a default hold of 0.5 Nm. Opening is not capped: a window there held the jaw shut.
@@ -558,10 +555,7 @@ impl Daemon {
         if st.mode == Mode::Released {
             self.exit(stream, &frame, 0, "stop");
         }
-        log(&format!(
-            "stop refused: the daemon is {}",
-            mode_name(st.mode)
-        ));
+        log(&format!("stop refused: the daemon is {}", st.mode.name()));
         frame
     }
 
@@ -619,7 +613,7 @@ impl Daemon {
             }
             None => log(&format!(
                 "enable refused: the daemon is {}, not released",
-                mode_name(st.mode)
+                st.mode.name()
             )),
         }
         self.state_frame(&st, seq)
@@ -841,13 +835,10 @@ pub fn socket_path(interface: &str, socket: Option<&Path>) -> PathBuf {
     if let Some(s) = socket {
         return s.to_path_buf();
     }
-    match std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
-        Some(d) => PathBuf::from(d).join(format!("maker-arm-{interface}.sock")),
-        None => {
-            log("serve: XDG_RUNTIME_DIR is not set; pass --socket PATH");
-            std::process::exit(2);
-        }
-    }
+    client::socket_path(interface).unwrap_or_else(|| {
+        log("serve: XDG_RUNTIME_DIR is not set; pass --socket PATH");
+        std::process::exit(2);
+    })
 }
 
 /// Waits for the first tick's pose and tracking clock, which Activate needs. A signal, a
@@ -994,27 +985,6 @@ fn finish(d: &Daemon, socket: &Path, why: &str) -> ! {
     std::process::exit(0);
 }
 
-pub(crate) fn mode_name(m: Mode) -> &'static str {
-    match m {
-        Mode::Holding => "holding",
-        Mode::Following => "following",
-        Mode::Refused => "refused",
-        Mode::Fault => "fault",
-        Mode::Released => "released",
-    }
-}
-
-/// Connects as `role` and sends the Hello. Without a daemon the error names the socket.
-pub(crate) fn connect(socket: &Path, role: Role) -> Result<UnixStream, String> {
-    let mut s = UnixStream::connect(socket)
-        .map_err(|e| format!("no daemon on {}: {e}", socket.display()))?;
-    s.set_read_timeout(Some(Duration::from_secs(10)))
-        .map_err(|e| e.to_string())?;
-    s.write_all(&wire::encode_client(&ClientFrame::Hello(role)))
-        .map_err(|e| e.to_string())?;
-    Ok(s)
-}
-
 fn ask(s: &mut UnixStream, op: Op) -> Result<StateFrame, String> {
     let f = ClientFrame::Control { seq: 1, op };
     s.write_all(&wire::encode_client(&f))
@@ -1049,7 +1019,7 @@ fn status_line(f: &StateFrame) -> String {
         "STATUS {{\"mode\": \"{}\", \"t\": {}, \"q\": {}, \"clamped\": {}, \"refused\": {}, \
          \"fault\": {}, \"temp_c\": {}, \"no_reply\": {}, \"temp_max_c\": {}, \
          \"temp_max_motor\": {}, \"digest\": \"{:016x}\"}}",
-        mode_name(f.mode),
+        f.mode.name(),
         f.t,
         serde_json::json!(f.q),
         f.clamped,
@@ -1068,7 +1038,7 @@ fn status_line(f: &StateFrame) -> String {
 pub fn release(interface: &str, socket: Option<&Path>, yes: bool) -> Result<(), String> {
     let mut s = connect(&socket_path(interface, socket), Role::Release)?;
     let f = ask(&mut s, Op::Poll)?;
-    say(&format!("daemon mode: {}", mode_name(f.mode)));
+    say(&format!("daemon mode: {}", f.mode.name()));
     if !yes {
         maker_arm_cli::confirm_release(&mut std::io::stdin().lock(), &mut std::io::stdout());
     }
@@ -1087,7 +1057,7 @@ pub fn enable(interface: &str, socket: Option<&Path>, yes: bool) -> Result<(), S
     if f.mode != Mode::Released {
         return Err(format!(
             "the daemon is {}, not released: nothing to enable",
-            mode_name(f.mode)
+            f.mode.name()
         ));
     }
     if !yes {
@@ -1103,7 +1073,7 @@ pub fn enable(interface: &str, socket: Option<&Path>, yes: bool) -> Result<(), S
     if f.mode != Mode::Holding {
         return Err(format!(
             "enable failed: the daemon answered {}, not holding. The daemon log says why.",
-            mode_name(f.mode)
+            f.mode.name()
         ));
     }
     say("torque enabled; the daemon holds the measured pose.");
@@ -1123,7 +1093,7 @@ pub fn stop(interface: &str, socket: Option<&Path>) -> Result<(), String> {
     if f.mode != Mode::Released {
         return Err(format!(
             "the daemon is {}, not released: nothing stopped. Run `maker-arm-cli release` first.",
-            mode_name(f.mode)
+            f.mode.name()
         ));
     }
     // The end of file comes with the daemon's exit.
@@ -1149,7 +1119,7 @@ fn released(mode: Mode) -> Result<(), String> {
     Err(format!(
         "release failed: the daemon answered {}, not released. The motors may still hold \
          torque. Support the arm.",
-        mode_name(mode)
+        mode.name()
     ))
 }
 
@@ -1357,7 +1327,7 @@ pub fn run(o: &ServeOptions, check: bool) -> Result<(), String> {
         if let Some(rec) = recorder.as_mut() {
             let (trk, trk_dropped) = st.shared.drain();
             rec.drain(&records, dropped, &trk, trk_dropped);
-            rec.mode(mode_name(st.mode));
+            rec.mode(st.mode.name());
         }
         st.clamped = st
             .clamped
