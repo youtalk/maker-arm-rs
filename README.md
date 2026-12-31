@@ -129,6 +129,8 @@ maker-arm-cli export --ident IDENT.json --urdf ARM.urdf --out MODEL
 
 The vendor zero is the pose folded against the base, with the gripper fully closed. The profile limits are in the vendor zero. The default calibration for an arm set to the vendor zero is `direction` `[1, 1, 1, 1, -1, 1, 1]` and `offset` all 0. It comes from the vendor's gravity convention. The gripper keeps direction 1, because the gripper map converts its angle. Write it as `CAL.json` and run `export` with it. The profile itself keeps direction 1 on every joint, so a session without `export` runs in the motor frame.
 
+The daemon refuses a profile with limits outside the `maker_arm_v1` limits, with one exception. The vendor's lower limit of J4 is -65.2 degrees, but a tool that points straight down over the desk needs more. On a real v1 arm, J4 reached its hard stop at -100.4 degrees (measured 2026-12-30, by hand with no torque). So a profile may set `q_lo` of J4 down to -1.6 rad (-91.7 degrees). `export` writes the vendor's limit. To go further, first fold J4 by hand and read its stop with `scan --watch`. Then edit `joints[3].q_lo` in the profile, stay 0.05 rad or more inside your stop, and check the file with `serve --check`.
+
 For an arm with another zero, the procedure to measure `direction` and `offset` is not published yet. A guessed calibration can drive a joint into its stop. Do not enable a real arm on a profile whose calibration you did not measure. A profile with `--caps` below 1 cuts `kp`, so the daemon applies the R33 error clamp to it (`e_max = 0.03 / kp_scale`).
 
 Hold rules:

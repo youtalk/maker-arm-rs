@@ -235,7 +235,8 @@ fn fixed<const N: usize>(v: &Value, field: &str) -> Result<[f64; N], String> {
 }
 
 /// A profile with the numeric overrides the binding's session path allows. The rules are
-/// `reduced_config` in bindings/maker-arm-py: a profile may only be stricter than v1.
+/// `reduced_config` in bindings/maker-arm-py: a profile may only be stricter than v1, except
+/// that J4 may go down to its measured bound (`ArmConfig::v1_limit_bounds`).
 pub fn profile_from_json(v: &Value, interface: &str) -> Result<ArmConfig, String> {
     const OVERRIDE: [&str; 4] = ["max_velocity", "kp_max", "kd_max", "limit_margin"];
     const FIXED: [&str; 3] = ["control_rate_hz", "feedback_timeout", "temp_hold_c"];
@@ -332,6 +333,7 @@ fn check_config(c: &ArmConfig, v1: &ArmConfig, virt: bool) -> Result<(), String>
             bad(field, format!("{x} exceeds the maker_arm_v1 value {cap}"))
         }
     };
+    let bounds = ArmConfig::v1_limit_bounds();
     for (i, (j, b)) in c.joints.iter().zip(&v1.joints).enumerate() {
         for (name, x) in [
             ("kp", j.kp),
@@ -372,13 +374,14 @@ fn check_config(c: &ArmConfig, v1: &ArmConfig, virt: bool) -> Result<(), String>
                 );
             }
         } else {
-            // Both ends go to the motor frame; each must land inside the v1 range.
+            // Both ends go to the motor frame; each must land inside the v1 bounds.
+            let (lo, hi) = bounds[i];
             for (name, x) in [("q_lo", j.q_lo), ("q_hi", j.q_hi)] {
                 let m = j.to_motor(x);
-                if m < b.q_lo || m > b.q_hi {
+                if m < lo || m > hi {
                     return bad(
                         format!("joints[{i}].{name}"),
-                        format!("{x} is {m} in the motor frame, outside the maker_arm_v1 range [{}, {}]", b.q_lo, b.q_hi),
+                        format!("{x} is {m} in the motor frame, outside the maker_arm_v1 range [{lo}, {hi}]"),
                     );
                 }
             }
@@ -823,6 +826,22 @@ mod tests {
         assert!(profile_from_json(&v, "vcan0").is_ok());
         let e = profile_from_json(&v, "can0").unwrap_err();
         assert!(e.contains("joints[2].q_lo"), "{e}");
+    }
+
+    #[test]
+    fn j4_may_go_down_to_its_measured_bound_and_no_further() {
+        let mut v = v1_json();
+        v["joints"][3]["q_lo"] = json!(-1.6);
+        let c = profile_from_json(&v, "can0").unwrap();
+        assert_eq!(c.joints[3].q_lo, -1.6);
+        v["joints"][3]["q_lo"] = json!(-1.61);
+        let e = profile_from_json(&v, "can0").unwrap_err();
+        assert!(e.contains("joints[3].q_lo"), "{e}");
+        // The other joints keep the vendor's limits.
+        let mut v = v1_json();
+        v["joints"][4]["q_lo"] = json!((-97.7f64).to_radians());
+        let e = profile_from_json(&v, "can0").unwrap_err();
+        assert!(e.contains("joints[4].q_lo"), "{e}");
     }
 
     #[test]

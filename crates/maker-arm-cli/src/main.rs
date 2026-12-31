@@ -370,7 +370,7 @@ enum Command {
         /// can0, vcan0 or sim
         #[arg(long)]
         interface: String,
-        /// A profile JSON that only narrows maker_arm_v1
+        /// A profile JSON that only narrows maker_arm_v1 (J4 may go down to -1.6 rad)
         #[arg(long)]
         profile: Option<PathBuf>,
         /// The dynamics model JSON
