@@ -879,6 +879,15 @@ def test_reduced_config_accepts_the_vendor_calibration_profile():
         m.Arm.sim(profile=p)
 
 
+def test_j4_may_go_down_to_its_measured_bound_and_no_further():
+    p = m.profile()
+    p["joints"][3]["q_lo"] = -1.6
+    m.Arm.sim(profile=p).stop()
+    p["joints"][3]["q_lo"] = -1.61
+    with pytest.raises(ValueError, match="joints\\[3\\].q_lo"):
+        m.Arm.sim(profile=p)
+
+
 def test_a_lowered_range_and_gains_are_accepted():
     p = m.profile()
     p["joints"][0]["q_lo"] += 0.1

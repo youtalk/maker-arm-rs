@@ -72,6 +72,14 @@ impl JointConfig {
     }
 }
 
+/// The lowest J4 limit a profile may ask for (rad, motor frame). The vendor's
+/// limit is -65.2 degrees, 0.05 rad inside its own stop capture. On a real v1
+/// arm in the vendor zero J4 goes on to its own hard stop at -100.4 degrees
+/// (2026-12-30, folded by hand with no torque: three times to the stop, 987
+/// readings, median at the stop -100.0). This value keeps 8.7 degrees from that
+/// stop. It is one arm's reading: check yours with `scan --watch` first.
+pub const J4_LO_BOUND: f64 = -1.60;
+
 /// The vendor's gripper rules. The gripper is also released on a fault,
 /// and its warning flag counts as a fault.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -240,6 +248,17 @@ impl ArmConfig {
         }
     }
 
+    /// The widest `[q_lo, q_hi]` that a profile for a v1 arm may set on each
+    /// joint, in the motor frame: the v1 limits, and on J4 the measured
+    /// `J4_LO_BOUND`. The v1 profile itself keeps the vendor's limits, so an arm
+    /// goes past them only if its own profile file says so.
+    pub fn v1_limit_bounds() -> Vec<(f64, f64)> {
+        let c = ArmConfig::maker_arm_v1();
+        let mut out: Vec<(f64, f64)> = c.joints.iter().map(|j| (j.q_lo, j.q_hi)).collect();
+        out[3].0 = J4_LO_BOUND;
+        out
+    }
+
     /// The vendor's Maker Arm Pro: `maker_arm_v1` with RS10P motors (25:1,
     /// ±42 Nm) on J2/J3 in place of the RS02. Limits, gains, rates and the
     /// gripper are the v1 values, as in the vendor's YAML. So are the torque
@@ -315,6 +334,27 @@ mod tests {
         // The vendor's `open_position_deg: -96.0` (new at a8adf2c) is the
         // gripper's open limit, the end this crate opens toward.
         assert_eq!(c.joints[6].q_lo, (-96.0f64).to_radians());
+    }
+
+    #[test]
+    fn only_the_lower_end_of_j4_may_go_past_the_vendor_limits() {
+        let c = ArmConfig::maker_arm_v1();
+        for (i, (j, (lo, hi))) in c
+            .joints
+            .iter()
+            .zip(ArmConfig::v1_limit_bounds())
+            .enumerate()
+        {
+            assert_eq!(hi, j.q_hi, "joint index {i}");
+            assert_eq!(
+                lo,
+                if i == 3 { J4_LO_BOUND } else { j.q_lo },
+                "joint index {i}"
+            );
+        }
+        // The stop measured on the arm is at -100.4 degrees. Keep the vendor's own
+        // backoff of 0.05 rad and more.
+        const { assert!(J4_LO_BOUND > -1.7523 + 0.05) };
     }
 
     #[test]
