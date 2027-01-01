@@ -5,8 +5,10 @@
 //!
 //! The run never enables and never releases. From Activate on, it sends one Command every
 //! 10 ms on a monotonic schedule and reads the reply to each. The seventh value of every
-//! command is `--jaw`, or the jaw position measured at Activate when no `--jaw` is given. It is
-//! the position of one jaw in m, half the gap between the jaws, as the daemon reports it. The
+//! command is the jaw: it goes from the position measured at Activate to `--jaw` along a
+//! minimum-jerk curve, while the arm plays the plan, and stays where it is when no `--jaw` is
+//! given. It is the position of one jaw in m, half the gap between the jaws, as the daemon
+//! reports it. The
 //! run stops on a daemon fault, a refused row, a hot motor, a lost
 //! daemon, the end of the input at a prompt and a signal. On every path after Activate it
 //! sends Deactivate, so the daemon holds the last row.
@@ -34,6 +36,10 @@ const SETTLE_S: f64 = 0.5;
 /// rad: a measured pose further than this from `--home` is refused.
 const HOME_MAX_RAD: f64 = 0.6;
 const PARK_LABEL: &str = "park";
+/// m/s: the peak speed of one jaw on its way to `--jaw`. The daemon limits the torque of a closing
+/// jaw only. Sent as one jump, 38 mm of opening drove the jaws of the first arm into their stop with
+/// 7.5 N m.
+const JAW_SPEED_M_S: f64 = 0.04;
 
 /// Set by the SIGINT, SIGTERM and SIGHUP handler, read before every command.
 static SIGNALED: AtomicBool = AtomicBool::new(false);
@@ -48,8 +54,7 @@ pub struct Options {
     pub socket: Option<PathBuf>,
     pub home: Option<Row6>,
     pub park: Option<Row6>,
-    /// m, the seventh value of every command: the position of one jaw, half the gap. None keeps
-    /// the position measured at Activate.
+    /// m: where one jaw goes, half the gap. None keeps the position measured at Activate.
     pub jaw: Option<f64>,
     pub v_max: f64,
     pub a_max: f64,
@@ -106,6 +111,28 @@ enum Piece {
 /// Ticks of `PERIOD` in `seconds`, at least one.
 fn ticks(seconds: f64) -> usize {
     (seconds * 1e9 / PERIOD_NS as f64).round().max(1.0) as usize
+}
+
+/// One jaw's way from the position measured at Activate, m.
+#[derive(Debug, PartialEq)]
+struct Jaw {
+    from: f64,
+    to: f64,
+    /// The ticks of the way: the minimum-jerk curve peaks at `JAW_SPEED_M_S`.
+    ticks: u32,
+}
+
+impl Jaw {
+    fn new(from: f64, to: f64) -> Jaw {
+        // The peak speed of a minimum-jerk curve is 15/8 of its mean.
+        let ticks = ticks(1.875 * (to - from).abs() / JAW_SPEED_M_S) as u32;
+        Jaw { from, to, ticks }
+    }
+
+    fn at(&self, tick: u32) -> f64 {
+        let s = f64::from(tick.min(self.ticks)) / f64::from(self.ticks);
+        self.from + (self.to - self.from) * s * s * s * (10.0 - 15.0 * s + 6.0 * s * s)
+    }
 }
 
 /// The walk to `target` (`_Run.walk`). No pieces when no joint is more than `AT_START_RAD`
@@ -230,7 +257,9 @@ fn deactivate(link: &mut Link) -> Result<(), String> {
 /// The sender: one Command per `PERIOD` from Activate on, each at its absolute deadline.
 struct Feed<'a> {
     link: &'a mut Link,
-    jaw: f64,
+    /// `--jaw`, m.
+    jaw_to: Option<f64>,
+    jaw: Jaw,
     stop_temp: f64,
     /// The deadline of tick 0, and its unix time in ns.
     start: Instant,
@@ -252,18 +281,13 @@ impl Feed<'_> {
         (self.start, self.start_ns) = (Instant::now(), unix_ns());
         self.refused = s.refused;
         self.last = std::array::from_fn(|j| s.q[j]);
-        if self.jaw.is_nan() {
-            self.jaw = s.q[6];
-        }
-        if !(self.last.iter().all(|x| x.is_finite()) && self.jaw.is_finite()) {
+        if !s.q.iter().all(|x| x.is_finite()) {
             return Err(cut(
                 "daemon",
-                format!(
-                    "the measured pose is not finite: {:?}, jaw {}",
-                    self.last, self.jaw
-                ),
+                format!("the measured pose is not finite: {:?}", s.q),
             ));
         }
+        self.jaw = Jaw::new(s.q[6], self.jaw_to.unwrap_or(s.q[6]));
         self.watch(&s)?;
         Ok(self.last)
     }
@@ -315,7 +339,7 @@ impl Feed<'_> {
         if SIGNALED.load(Ordering::Relaxed) {
             return Err(cut("interrupted", "SIGINT, SIGTERM or SIGHUP".into()));
         }
-        let mut q = [self.jaw; 7];
+        let mut q = [self.jaw.at(self.k); 7];
         q[..6].copy_from_slice(&row);
         let s = self.link.command(q).map_err(|e| cut("daemon", e))?;
         self.k += 1;
@@ -495,6 +519,10 @@ fn steps(
     if let Some(park) = o.park {
         feed.play(marks, input, &walk(feed.last, park, PARK_LABEL))?;
     }
+    // A plan can be shorter than the jaw's way.
+    while feed.k <= feed.jaw.ticks {
+        feed.send(feed.last)?;
+    }
     Ok(())
 }
 
@@ -545,8 +573,8 @@ pub fn run(o: &Options) -> Result<(), String> {
     }
     let mut feed = Feed {
         link: &mut link,
-        // Without --jaw, Activate sets it to the measured gap.
-        jaw: o.jaw.unwrap_or(f64::NAN),
+        jaw_to: o.jaw,
+        jaw: Jaw::new(0.0, 0.0), // Activate measures it
         stop_temp: o.stop_temp,
         start: Instant::now(),
         start_ns: 0,
@@ -711,6 +739,22 @@ mod tests {
         near[5] += 0.9 * plan::AT_START_RAD;
         assert!(walk(START, near, "x").is_empty());
         assert_eq!((ticks(0.004), ticks(1.0), ticks(10.0)), (1, 100, 1000));
+    }
+
+    #[test]
+    fn the_jaw_goes_along_a_minimum_jerk_curve_and_then_stays() {
+        let open = Jaw::new(0.0002, 0.0382);
+        assert_eq!(open.ticks, 178); // 38 mm with a peak of 40 mm/s
+        let way: Vec<f64> = (0..=200).map(|k| open.at(k)).collect();
+        assert_eq!((way[0], way[178], way[200]), (0.0002, 0.0382, 0.0382));
+        let fastest = way.windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max);
+        assert!(way.windows(2).all(|w| w[1] >= w[0]));
+        assert!((fastest - 0.0004).abs() < 2e-6, "{fastest}");
+        assert!(way[1] - way[0] < 1e-6, "no jump at the start");
+        let shut = Jaw::new(0.0382, 0.0002);
+        assert!((shut.at(89) - open.at(89)).abs() < 1e-12);
+        let stay = Jaw::new(0.01, 0.01);
+        assert_eq!((stay.ticks, stay.at(0), stay.at(9)), (1, 0.01, 0.01));
     }
 
     #[test]
