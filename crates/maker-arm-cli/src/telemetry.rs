@@ -1,7 +1,9 @@
 //! `serve --telemetry PATH`: every drained tick of the loop and of the tracking controller,
 //! as JSON Lines. The first line is the header, and each later line names its kind in `k`:
 //! `l` a loop row, `t` a tracking row, `d` one drain (the clock pair and both rings' dropped
-//! counts), `m` a mode change. A non-finite value is `null`.
+//! counts), `m` a mode change. A non-finite value is `null`. A loop row ends with `late`, how
+//! long after its deadline the tick started, `work`, how long the tick took, and `reply`, how
+//! long each motor's reply took (`null` where none came), all in seconds.
 //!
 //! The accept loop writes, never the control loop. A write error stops the recording with
 //! one log line and leaves the daemon as it was.
@@ -104,6 +106,7 @@ impl Recorder {
                 "feedback_age": m(|s| s.feedback_age),
                 "cmd_pos": c(|j| j.pos), "cmd_vel": c(|j| j.vel), "cmd_kp": c(|j| j.kp),
                 "cmd_kd": c(|j| j.kd), "cmd_tau": c(|j| j.tau),
+                "late": r.late, "work": r.work, "reply": r.reply,
             }));
         }
         for t in trk {
@@ -162,6 +165,17 @@ mod tests {
             motors: vec![motor; 7],
             sent: vec![cmd; 7],
             clamped: true,
+            late: 0.0026,
+            work: 0.0031,
+            reply: vec![
+                0.0004,
+                0.0004,
+                0.0004,
+                0.0004,
+                0.0004,
+                0.0035,
+                f64::INFINITY,
+            ],
         };
         let trk = Telemetry {
             tick_t: 1.25,
@@ -179,6 +193,11 @@ mod tests {
         assert_eq!(v[2]["q"][0], 0.5);
         assert_eq!(v[2]["cmd_kp"][6], 30.0);
         assert_eq!(v[2]["clamped"], true);
+        assert_eq!(v[2]["late"], 0.0026);
+        assert_eq!(v[2]["work"], 0.0031);
+        // The sixth motor's reply took 3.5 ms, and the seventh sent none.
+        assert_eq!(v[2]["reply"][5], 0.0035);
+        assert!(v[2]["reply"][6].is_null());
         // A motor with no feedback yet: the infinite age is null, not a parse error.
         assert!(v[2]["feedback_age"][0].is_null());
         assert_eq!(v[3]["tick_t"], 1.25);

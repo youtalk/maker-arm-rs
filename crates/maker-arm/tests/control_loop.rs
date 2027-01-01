@@ -1341,6 +1341,88 @@ fn wait_for(what: &str, done: impl Fn() -> bool) {
     }
 }
 
+/// Holds the pose, and sleeps in one update: a tick that runs past its deadline.
+struct SlowOnce {
+    hold: HoldController,
+    updates: u64,
+    slow_at: u64,
+    sleep: Duration,
+}
+
+impl Controller for SlowOnce {
+    fn update(&mut self, state: &ArmState, dt: f64) -> ArmCommand {
+        self.updates += 1;
+        if self.updates == self.slow_at {
+            std::thread::sleep(self.sleep);
+        }
+        self.hold.update(state, dt)
+    }
+}
+
+#[test]
+fn a_record_says_how_late_its_tick_started_and_how_long_it_took() {
+    let c = fast(ArmConfig::maker_arm_v1());
+    let period = 1.0 / c.control_rate_hz;
+
+    // A tick that no loop paced: no deadline, so it is never late.
+    let mut s = enabled_session(&c);
+    let mut hold = HoldController::from_config(&c);
+    let alone = s.tick(&mut hold).expect("tick").record.expect("a record");
+    assert_eq!(alone.late, 0.0);
+    assert!(alone.work > 0.0 && alone.work < 1.0, "work {}", alone.work);
+
+    let slow = SlowOnce {
+        hold: HoldController::from_config(&c),
+        updates: 0,
+        slow_at: 10,
+        sleep: Duration::from_secs_f64(2.0 * period),
+    };
+    let running = s.start(Box::new(slow), None).expect("start");
+    wait_for("twenty ticks of the loop", || {
+        running.snapshot().is_some_and(|s| s.arm.tick >= 21)
+    });
+    let (records, dropped) = running.drain();
+    let (_, res) = running.stop_and_disable();
+    res.expect("clean stop");
+    assert_eq!(dropped, 0);
+    assert!(records.windows(2).all(|w| w[1].tick == w[0].tick + 1));
+    assert!(records.iter().all(|r| r.late >= 0.0 && r.work > 0.0));
+    // The loop's first tick has no deadline.
+    assert_eq!((records[0].tick, records[0].late), (2, 0.0));
+    // The tenth update slept two periods, so its tick took that long, and the next tick
+    // started at least a period after its own deadline.
+    assert!(records[9].work >= 2.0 * period, "work {}", records[9].work);
+    assert!(
+        records[10].late >= 0.99 * period,
+        "late {}",
+        records[10].late
+    );
+    assert!(records[10].work < 2.0 * period, "work {}", records[10].work);
+}
+
+#[test]
+fn a_record_says_how_long_each_motors_reply_took() {
+    let mut c = ArmConfig::maker_arm_v1();
+    c.reply_wait_us = 20_000;
+    let wait = c.reply_wait_us as f64 * 1e-6;
+    let delay = Duration::from_millis(1);
+    let (mut s, _sent) = Delayed::session(&c, delay);
+    let mut hold = HoldController::from_config(&c);
+    let r = s.tick(&mut hold).expect("tick").record.expect("a record");
+    // Every reply is a millisecond on its way, and the tick waits for each in turn.
+    assert_eq!(r.reply.len(), 7);
+    for (i, took) in r.reply.iter().enumerate() {
+        assert!((0.001..wait).contains(took), "motor {}: {took}", i + 1);
+    }
+    assert!(r.work >= r.reply.iter().sum::<f64>(), "work {}", r.work);
+    // A motor that does not answer: its wait shows in the tick's time, and it has no reply.
+    s.backend_as_sim().unwrap().set_muted(4, true);
+    let r = s.tick(&mut hold).expect("tick").record.expect("a record");
+    assert!(r.reply[3].is_infinite(), "{:?}", r.reply);
+    assert!(r.reply.iter().filter(|t| t.is_finite()).count() == 6);
+    assert!(r.work >= wait + 0.006, "work {}", r.work);
+}
+
 fn ramp_ticks(c: &ArmConfig) -> usize {
     (RELEASE_RAMP_S * c.control_rate_hz).round() as usize
 }

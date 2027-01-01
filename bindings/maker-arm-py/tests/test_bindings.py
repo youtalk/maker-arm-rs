@@ -734,6 +734,10 @@ def test_drain_returns_the_ticks_since_the_last_drain():
         assert len(d[col]) == len(d["t"]) and len(d[col][0]) == 7
     assert len(d["tick"]) == len(d["clamped"]) == len(d["t"])
     assert d["tick"] == list(range(d["tick"][0], d["tick"][0] + len(d["tick"])))
+    assert len(d["late"]) == len(d["work"]) == len(d["t"])
+    assert d["late"][0] == 0.0 and min(d["late"]) >= 0.0 and min(d["work"]) > 0.0
+    assert len(d["reply"]) == len(d["t"]) and len(d["reply"][0]) == 7
+    assert all(0.0 <= took < 1.0 for row in d["reply"] for took in row)
     time.sleep(0.05)
     assert arm.drain()["t"][0] > d["t"][-1]
     arm.stop()

@@ -707,7 +707,10 @@ impl Arm {
 
     /// The ticks since the last drain as columns, oldest first, or None if no loop is running.
     ///
-    /// `t`, `tick` and `clamped` hold one entry per tick. `q`, `dq`, `tau`, `temp`,
+    /// `t`, `tick` and `clamped` hold one entry per tick, and so do `late` and `work`: how
+    /// long after its deadline the tick started and how long it took, in seconds (a tick
+    /// that starts late woke late, or the tick before it took too long). `reply` holds per
+    /// tick how long each motor's reply took, seven wide, infinite where none came. `q`, `dq`, `tau`, `temp`,
     /// `fault_bits` (the fault word) and `feedback_age` are what the controller read, and
     /// `cmd_pos`, `cmd_vel`, `cmd_kp`, `cmd_kd` and `cmd_tau` are the command that went out
     /// after the clamp; each of
@@ -755,6 +758,12 @@ impl Arm {
         d.set_item("cmd_kp", sent(&|c| c.kp))?;
         d.set_item("cmd_kd", sent(&|c| c.kd))?;
         d.set_item("cmd_tau", sent(&|c| c.tau))?;
+        d.set_item("late", records.iter().map(|r| r.late).collect::<Vec<_>>())?;
+        d.set_item("work", records.iter().map(|r| r.work).collect::<Vec<_>>())?;
+        d.set_item(
+            "reply",
+            records.iter().map(|r| r.reply.clone()).collect::<Vec<_>>(),
+        )?;
         d.set_item("dropped", dropped)?;
         Ok(Some(d.into()))
     }
