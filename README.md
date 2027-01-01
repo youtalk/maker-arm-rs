@@ -252,7 +252,7 @@ Six commands read recorded runs. They open no bus and need no arm. With them you
 
 A run is two files in one directory:
 
-- `NAME.jsonl`: the telemetry that `maker-arm-cli serve --telemetry NAME.jsonl` records. It holds every tick of the control loop and of the tracking controller.
+- `NAME.jsonl`: the telemetry that `maker-arm-cli serve --telemetry NAME.jsonl` records. It holds every tick of the control loop and of the tracking controller. A row of the control loop also says how long after its deadline the tick started (`late`), how long the tick took (`work`) and how long each motor's reply took (`reply`, `null` where none came), all in seconds. A tick starts late when the loop's thread woke late, or when the tick before it took longer than the period. That happens when a motor's reply comes late, because a tick waits for each reply before it sends the next frame.
 - `NAME.marks.json`: the marks that the run client writes. A mark is one segment of the plan, with its start and its end in unix nanoseconds.
 
 A command takes the path of the telemetry file and finds the marks file beside it. `maker-arm-cli run` writes the marks file (see "Plan and run" below).

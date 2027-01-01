@@ -40,6 +40,17 @@ pub struct TickRecord {
     /// released gripper gets a disable instead of its entry.
     pub sent: ArmCommand,
     pub clamped: bool,
+    /// How long after its deadline the loop started this tick, in seconds. Either the thread
+    /// woke late, or the tick before ran past the deadline: that tick's `work` says which.
+    /// 0 for the first tick of a loop, and for a tick that no background loop paced.
+    pub late: f64,
+    /// How long the tick took from its start to this record, in seconds: the state it read,
+    /// the controller, and each motor's frame with the wait for its reply.
+    pub work: f64,
+    /// How long each motor's reply to this tick's frame took, in seconds, from the send to
+    /// the reply. Infinite where no reply came within `reply_wait_us`, and for a motor that
+    /// got no frame this tick.
+    pub reply: Vec<f64>,
 }
 
 /// Ticks the telemetry rings hold: 20 s at 200 Hz. Both rings (the loop's and the tracking
@@ -446,6 +457,10 @@ impl Session {
     }
 
     fn tick_once(&mut self, controller: &mut dyn Controller) -> Result<TickOutcome, SessionError> {
+        let started = Instant::now();
+        self.reply_took.clear();
+        self.reply_took
+            .resize(self.config().joints.len(), f64::INFINITY);
         if self.state() != SessionState::Enabled && self.state() != SessionState::Fault {
             return Err(SessionError::WrongState {
                 expected: "Enabled",
@@ -577,6 +592,9 @@ impl Session {
             motors: snapshot.motors,
             sent: cmd,
             clamped,
+            late: 0.0, // the loop that paces the ticks fills it in
+            work: started.elapsed().as_secs_f64(),
+            reply: self.reply_took.clone(),
         };
         Ok(TickOutcome {
             fault: self.fault.clone(),
@@ -656,7 +674,10 @@ impl Session {
         }
         let wait = Duration::from_micros(self.config().reply_wait_us);
         for (i, f) in frames {
-            self.send_to(i, f, false, wait)?;
+            let sent = Instant::now();
+            if self.send_to(i, f, false, wait)? {
+                self.reply_took[i] = sent.elapsed().as_secs_f64();
+            }
         }
         if grip.is_some() {
             self.grip_sent = grip;
@@ -734,6 +755,8 @@ impl Session {
             let _ = ready_tx.send(Ok(()));
             let period = Duration::from_secs_f64(1.0 / self.config().control_rate_hz);
             let mut next = Instant::now() + period;
+            // How long after its deadline the coming tick starts. The first tick has none.
+            let mut late = 0.0;
             let mut result = Ok(());
             // A tick's snapshot that `try_lock` could not publish; the next tick replaces it,
             // and the blocking publish after the loop sends the last one.
@@ -747,7 +770,10 @@ impl Session {
                 }
                 match self.tick(controller.as_mut()) {
                     Ok(outcome) => match outcome.record {
-                        Some(r) => records.record(r, &sh.ring),
+                        Some(mut r) => {
+                            r.late = late;
+                            records.record(r, &sh.ring)
+                        }
                         None => records.try_flush(&sh.ring),
                     },
                     Err(e) => {
@@ -803,10 +829,14 @@ impl Session {
                 if next > now {
                     std::thread::sleep(next - now);
                 }
+                // The coming tick starts here. It is late when the sleep ran over, or when
+                // this tick ended after the deadline.
+                let woke = Instant::now();
+                late = woke.saturating_duration_since(next).as_secs_f64();
                 next += period;
                 // Same catch-up clamp as `run()`: drop missed deadlines
                 // rather than repaying them as a burst of MIT frames.
-                next = next.max(Instant::now());
+                next = next.max(woke);
             }
             records.flush_blocking(&sh.ring);
             if let Some(snap) = unpublished {

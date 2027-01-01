@@ -334,6 +334,9 @@ pub struct Session {
     pub(crate) open: Vec<f64>,
     /// The release ramp, from the tick it starts after to the end of the loop.
     pub(crate) ramp: Option<Ramp>,
+    /// How long each motor's reply to the last tick's frame took, in seconds
+    /// (`TickRecord::reply`).
+    pub(crate) reply_took: Vec<f64>,
     /// The gripper's CAN_TIMEOUT from before enable, kept for the restore.
     watchdog_restore: Option<u32>,
     /// The MCU ids announced on extended id 0x7FFE since the last enable.
@@ -442,6 +445,7 @@ impl Session {
             sent: Vec::new(),
             open: Vec::new(),
             ramp: None,
+            reply_took: Vec::new(),
             watchdog_restore: None,
             power_ups: HashSet::new(),
             awaited_param: None,
