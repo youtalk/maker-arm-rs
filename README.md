@@ -214,7 +214,7 @@ What `run` does:
 5. It plays the segments. Before a trajectory it walks to the first row with a minimum-jerk move.
 6. With `--park` it walks to that pose at the end. Use a pose near the rest, because a release in a raised pose drops the arm.
 
-The jaw gets one value in every command: `--jaw`, the position of one jaw in meters. That is half the gap between the two jaws, and it is the unit of the jaw in the daemon's status. With no `--jaw`, it is the position measured at the start. A value under the closed position presses the jaws together, up to the closing torque limit of the daemon.
+`--jaw` is where one jaw goes, in meters. That is half the gap between the two jaws, and it is the unit of the jaw in the daemon's status. The jaw leaves its measured position at the start of the run and goes there along a minimum-jerk curve, at most 40 mm/s fast, while the arm plays the plan. The run does not end before the jaw is there. With no `--jaw`, it stays at the position measured at the start. A value under the closed position presses the jaws together, up to the closing torque limit of the daemon.
 
 `run` cuts the plan and writes the reason into the marks file in these cases:
 

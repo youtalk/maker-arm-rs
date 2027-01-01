@@ -400,6 +400,36 @@ fn park_ends_the_run_at_the_park_pose() {
 }
 
 #[test]
+fn the_jaw_goes_to_its_place_smoothly_however_short_the_plan() {
+    let rig = Rig::start();
+    let plan = rig.plan("plan.json", json!([{"hold": 0.1}]));
+    let mut monitor = rig.d.connect(Role::Monitor);
+    let from = monitor.poll().q[6];
+    let to = if from > 0.02 {
+        from - 0.015
+    } else {
+        from + 0.015
+    };
+    let (flag, start) = (format!("--jaw={to}"), Instant::now());
+    let p = rig.run(&plan, "run.marks.json", &["--yes", &flag]);
+    let mut way = vec![from];
+    while (way[way.len() - 1] - to).abs() > 1e-4 && start.elapsed() < LONG {
+        std::thread::sleep(Duration::from_millis(10));
+        way.push(monitor.poll().q[6]);
+    }
+    let (code, out, err) = p.finish();
+    assert_eq!(code, Some(0), "{out:?} {err}");
+    // 15 mm with a peak of 40 mm/s: a poll is late by a few periods at most.
+    let largest = way
+        .windows(2)
+        .map(|w| (w[1] - w[0]).abs())
+        .fold(0.0, f64::max);
+    assert!(largest < 0.005, "{largest}: {way:?}");
+    assert!(way.len() > 20, "{way:?}");
+    rig.second_run("second.marks.json");
+}
+
+#[test]
 fn the_end_of_the_input_at_a_prompt_cuts_the_run() {
     let rig = Rig::start();
     let plan = rig.plan("plan.json", json!([{"prompt": "push", "record": "r1"}]));
