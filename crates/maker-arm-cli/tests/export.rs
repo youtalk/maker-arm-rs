@@ -104,6 +104,7 @@ fn serve_options(interface: &str, profile: &Path, dynamics: &Path) -> ServeOptio
         socket: None,
         persist: false,
         telemetry: None,
+        stamps: false,
     }
 }
 

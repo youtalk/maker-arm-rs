@@ -4,7 +4,7 @@ use maker_arm::{
     RELEASE_RAMP_S,
 };
 use maker_arm_protocol::{mit, RS00};
-use maker_arm_transport::{CanBackend, TransportError};
+use maker_arm_transport::{CanBackend, Stamp, TransportError};
 use std::f64::consts::TAU;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1421,6 +1421,140 @@ fn a_record_says_how_long_each_motors_reply_took() {
     assert!(r.reply[3].is_infinite(), "{:?}", r.reply);
     assert!(r.reply.iter().filter(|t| t.is_finite()).count() == 6);
     assert!(r.work >= wait + 0.006, "work {}", r.work);
+}
+
+/// A `SimArm` whose every delivered frame comes with its times, as a CAN socket gives them
+/// under `SocketCanBackend::stamps`. The n-th frame was at the adapter n ms after the first,
+/// by a clock that does not agree with the system's; the kernel had it 0.2 ms later and the
+/// loop 0.1 ms after that.
+struct Stamped {
+    sim: SimArm,
+    /// Whether the adapter gives a time of its own: a vcan does not.
+    hw: bool,
+    frames: u32,
+    last: Option<Stamp>,
+}
+
+impl Stamped {
+    fn session(c: &ArmConfig, hw: bool) -> Session {
+        let b = Stamped {
+            sim: SimArm::new(c),
+            hw,
+            frames: 0,
+            last: None,
+        };
+        let mut s = Session::connect(Box::new(b), c.clone()).expect("connect");
+        s.enable().expect("enable");
+        s
+    }
+}
+
+impl CanBackend for Stamped {
+    fn send(&mut self, id: u32, data: &[u8; 8]) -> Result<(), TransportError> {
+        self.sim.send(id, data)
+    }
+
+    fn recv(&mut self, timeout: Duration) -> Result<Option<(u32, [u8; 8])>, TransportError> {
+        let frame = self.sim.recv(timeout)?;
+        self.last = frame.map(|_| {
+            self.frames += 1;
+            let at = Duration::from_millis(u64::from(self.frames));
+            let kernel = Duration::from_secs(1_800_000_000) + at + Duration::from_micros(200);
+            Stamp {
+                hw: self.hw.then_some(Duration::from_secs(40_000) + at),
+                sw: Some(kernel),
+                seen: kernel + Duration::from_micros(100),
+            }
+        });
+        Ok(frame)
+    }
+
+    fn last_stamp(&self) -> Option<Stamp> {
+        self.last
+    }
+
+    fn listen(&mut self, window: Duration) -> Result<Option<(u32, [u8; 8])>, TransportError> {
+        self.sim.listen(window)
+    }
+
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(&mut self.sim)
+    }
+}
+
+#[test]
+fn a_record_says_where_each_reply_was_when_if_the_backend_notes_it() {
+    let c = ArmConfig::maker_arm_v1();
+    let near = |got: f64, want: f64| (got - want).abs() < 1e-9;
+    let mut s = Stamped::session(&c, true);
+    let mut hold = HoldController::from_config(&c);
+    let r = s.tick(&mut hold).expect("tick").record.expect("a record");
+    // Seven replies in a row: each clock counts from the first of them, the system's from
+    // the moment the loop had it.
+    assert_eq!(r.reply_times.len(), 7);
+    for (i, t) in r.reply_times.iter().enumerate() {
+        let at = i as f64 * 1e-3;
+        assert!(near(t.hw, at), "motor {}: {t:?}", i + 1);
+        assert!(near(t.sw, at - 1e-4), "motor {}: {t:?}", i + 1);
+        assert!(near(t.seen, at), "motor {}: {t:?}", i + 1);
+    }
+    // The zeros stay: the next tick's times go on from this one's, past the frames between.
+    let first = r.reply_times[0];
+    let r = s.tick(&mut hold).expect("tick").record.expect("a record");
+    let next = r.reply_times[0];
+    assert!(
+        next.hw >= first.hw + 7e-3 && near(next.seen, next.hw),
+        "{next:?}"
+    );
+    // A motor that does not answer has no times, and the others keep theirs.
+    s.backend_as_sim().unwrap().set_muted(4, true);
+    let r = s.tick(&mut hold).expect("tick").record.expect("a record");
+    let none = r.reply_times[3];
+    assert!(
+        none.hw.is_nan() && none.sw.is_nan() && none.seen.is_nan(),
+        "{none:?}"
+    );
+    let with: Vec<_> = r
+        .reply_times
+        .iter()
+        .filter(|t| t.seen.is_finite())
+        .collect();
+    assert_eq!(with.len(), 6);
+    assert!(with
+        .iter()
+        .all(|t| near(t.seen, t.hw) && near(t.sw, t.hw - 1e-4)));
+}
+
+#[test]
+fn an_adapter_with_no_clock_of_its_own_leaves_only_the_kernels_and_the_loops_time() {
+    let c = ArmConfig::maker_arm_v1();
+    let mut s = Stamped::session(&c, false);
+    let mut hold = HoldController::from_config(&c);
+    let r = s.tick(&mut hold).expect("tick").record.expect("a record");
+    assert_eq!(r.reply_times.len(), 7);
+    for (i, t) in r.reply_times.iter().enumerate() {
+        assert!(t.hw.is_nan(), "motor {}: {t:?}", i + 1);
+        assert!(
+            (t.seen - i as f64 * 1e-3).abs() < 1e-9,
+            "motor {}: {t:?}",
+            i + 1
+        );
+        assert!(
+            (t.seen - t.sw - 1e-4).abs() < 1e-9,
+            "motor {}: {t:?}",
+            i + 1
+        );
+    }
+}
+
+#[test]
+fn a_backend_that_notes_no_times_leaves_a_record_without_them() {
+    let c = ArmConfig::maker_arm_v1();
+    let (mut s, _sent) = Delayed::session(&c, Duration::ZERO);
+    let mut hold = HoldController::from_config(&c);
+    let r = s.tick(&mut hold).expect("tick").record.expect("a record");
+    assert_eq!(r.reply.len(), 7);
+    assert!(r.reply_times.is_empty(), "{:?}", r.reply_times);
 }
 
 fn ramp_ticks(c: &ArmConfig) -> usize {

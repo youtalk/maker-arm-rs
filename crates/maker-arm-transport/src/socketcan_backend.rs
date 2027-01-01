@@ -1,6 +1,6 @@
-use crate::{CanBackend, TransportError, POWER_UP_ID};
+use crate::{CanBackend, Stamp, TransportError, POWER_UP_ID};
 use socketcan::{CanFilter, CanFrame, CanSocket, EmbeddedFrame, Socket, SocketOptions, StandardId};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// `can_id` bit the kernel sets on extended-id frames.
 const CAN_EFF_FLAG: u32 = 0x8000_0000;
@@ -19,6 +19,22 @@ pub struct SocketCanBackend {
     /// `setsockopt` when the requested timeout actually changes: at ~1 kHz
     /// the timeout is the same value on every call.
     read_timeout: Option<Duration>,
+    /// `stamps(true)` was called: a blocking `recv` reads each frame with its times.
+    stamps: bool,
+    /// The times of the frame the last `recv` delivered, if it read them.
+    last: Option<Stamp>,
+}
+
+/// What `stamps` asks the socket for: the kernel's own receive time (taken in the network
+/// stack) and the adapter's. Each needs its pair of flags, one to take the time and one to
+/// report it. The adapter's is taken by the driver whether or not a socket asks.
+const STAMP_FLAGS: u32 = socketcan::SOF_TIMESTAMPING_RX_SOFTWARE
+    | socketcan::SOF_TIMESTAMPING_SOFTWARE
+    | socketcan::SOF_TIMESTAMPING_RX_HARDWARE
+    | socketcan::SOF_TIMESTAMPING_RAW_HARDWARE;
+
+fn since_epoch(t: SystemTime) -> Duration {
+    t.duration_since(UNIX_EPOCH).unwrap_or_default()
 }
 
 /// Reduces one received frame to what the MIT protocol can carry, or
@@ -87,7 +103,48 @@ impl SocketCanBackend {
         Ok(Self {
             sock,
             read_timeout: None,
+            stamps: false,
+            last: None,
         })
+    }
+
+    /// Asks the socket for the receive times of every frame from now on (`Stamp`, read
+    /// with `last_stamp`), or stops asking. Returns whether the interface's adapter gives a
+    /// time of its own; without one, a `Stamp` has the kernel's time only.
+    ///
+    /// Off, which is how a backend opens, `recv` reads exactly as it did before this
+    /// existed. On, a blocking `recv` reads the frame with `recvmsg` instead of `read`, under
+    /// the same timeout, and reads the system's clock once. A poll (`Duration::ZERO`) reads
+    /// no times either way. Asking for the kernel's time makes the kernel stamp every
+    /// received packet of the machine while this socket is open, as a capture program does.
+    pub fn stamps(&mut self, on: bool) -> Result<bool, TransportError> {
+        self.sock
+            .set_timestamping(if on { STAMP_FLAGS } else { 0 })
+            .map_err(io_error)?;
+        self.stamps = on;
+        self.last = None;
+        Ok(on && self.sock.has_hw_timestamps())
+    }
+
+    /// One blocking read of a frame with its times, under the socket's read timeout.
+    fn read_stamped(&mut self) -> std::io::Result<CanFrame> {
+        loop {
+            match self.sock.read_frame_with_timestamps() {
+                // A signal ends a read under a timeout whatever its handler asked for.
+                // `read_frame` reads again then, so this does too: a Ctrl-C to the daemon
+                // must not look like a transport error.
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+                Ok((frame, ts)) => {
+                    self.last = Some(Stamp {
+                        hw: ts.hw,
+                        sw: ts.sw.map(since_epoch),
+                        seen: since_epoch(SystemTime::now()),
+                    });
+                    return Ok(frame);
+                }
+            }
+        }
     }
 }
 
@@ -99,6 +156,7 @@ impl CanBackend for SocketCanBackend {
     }
 
     fn recv(&mut self, timeout: Duration) -> Result<Option<(u32, [u8; 8])>, TransportError> {
+        self.last = None;
         let read = if timeout.is_zero() {
             // `set_read_timeout(Duration::ZERO)` forwards to
             // `setsockopt(SO_RCVTIMEO, {0, 0})`, and Linux reads an all-zero
@@ -114,7 +172,11 @@ impl CanBackend for SocketCanBackend {
                 self.sock.set_read_timeout(timeout).map_err(io_error)?;
                 self.read_timeout = Some(timeout);
             }
-            self.sock.read_frame()
+            if self.stamps {
+                self.read_stamped()
+            } else {
+                self.sock.read_frame()
+            }
         };
         match read {
             // A frame this transport does not deliver (remote, extended-id,
@@ -125,7 +187,13 @@ impl CanBackend for SocketCanBackend {
             // "the timeout elapsed", so an early return is legal, and with
             // the kernel filter installed by `open` this path is only
             // reachable for a socket that lost its filter.
-            Ok(frame) => Ok(accept_frame(&frame)),
+            Ok(frame) => {
+                let frame = accept_frame(&frame);
+                if frame.is_none() {
+                    self.last = None;
+                }
+                Ok(frame)
+            }
             Err(e)
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::TimedOut =>
@@ -134,6 +202,10 @@ impl CanBackend for SocketCanBackend {
             }
             Err(e) => Err(io_error(e)),
         }
+    }
+
+    fn last_stamp(&self) -> Option<Stamp> {
+        self.last
     }
 }
 

@@ -58,13 +58,13 @@
 
 use crate::clamp::ClampError;
 use crate::config::ArmConfig;
-use crate::control_loop::Ramp;
+use crate::control_loop::{Ramp, ReplyTimes};
 use crate::controller::HoldController;
 use crate::health::{FaultReason, HealthMonitor};
 use crate::sim::SimArm;
 use crate::state::{ArmCommand, ArmState, MotorState};
 use maker_arm_protocol::{self as p, mit};
-use maker_arm_transport::{CanBackend, TransportError, POWER_UP_ID};
+use maker_arm_transport::{CanBackend, Stamp, TransportError, POWER_UP_ID};
 use std::collections::HashSet;
 use std::f64::consts::TAU;
 use std::time::{Duration, Instant};
@@ -337,6 +337,13 @@ pub struct Session {
     /// How long each motor's reply to the last tick's frame took, in seconds
     /// (`TickRecord::reply`).
     pub(crate) reply_took: Vec<f64>,
+    /// Where each motor's reply to the last tick's frame was when (`TickRecord::reply_times`).
+    /// Empty unless the backend notes the times of its frames.
+    pub(crate) reply_times: Vec<ReplyTimes>,
+    /// The zeros of `ReplyTimes`: the system's clock when the loop had the first reply that
+    /// came with its times, and the adapter's clock at its own first stamp.
+    stamp_zero: Option<Duration>,
+    stamp_hw_zero: Option<Duration>,
     /// The gripper's CAN_TIMEOUT from before enable, kept for the restore.
     watchdog_restore: Option<u32>,
     /// The MCU ids announced on extended id 0x7FFE since the last enable.
@@ -446,6 +453,9 @@ impl Session {
             open: Vec::new(),
             ramp: None,
             reply_took: Vec::new(),
+            reply_times: Vec::new(),
+            stamp_zero: None,
+            stamp_hw_zero: None,
             watchdog_restore: None,
             power_ups: HashSet::new(),
             awaited_param: None,
@@ -671,6 +681,29 @@ impl Session {
         })?;
         self.slots[idx].missed = !got;
         Ok(got)
+    }
+
+    /// The times of the reply that the last `send_to` got, from a backend that notes them
+    /// (`CanBackend::last_stamp`), counted from this session's first such reply.
+    pub(crate) fn last_reply_times(&mut self) -> Option<ReplyTimes> {
+        let stamp = self.backend.last_stamp()?;
+        Some(self.times_of(stamp))
+    }
+
+    fn times_of(&mut self, stamp: Stamp) -> ReplyTimes {
+        let zero = *self.stamp_zero.get_or_insert(stamp.seen);
+        let hw_zero = self.stamp_hw_zero.or(stamp.hw);
+        self.stamp_hw_zero = hw_zero;
+        // In whole nanoseconds first: a time since the epoch has no microsecond left in f64.
+        let since = |t: Option<Duration>, zero: Option<Duration>| match (t, zero) {
+            (Some(t), Some(zero)) => (t.as_nanos() as i128 - zero.as_nanos() as i128) as f64 * 1e-9,
+            _ => f64::NAN,
+        };
+        ReplyTimes {
+            hw: since(stamp.hw, hw_zero),
+            sw: since(stamp.sw, Some(zero)),
+            seen: since(Some(stamp.seen), Some(zero)),
+        }
     }
 
     /// `CanBackend::send_and_wait`, then every frame it saw is dispatched,

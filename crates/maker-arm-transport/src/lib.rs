@@ -47,6 +47,23 @@ impl std::fmt::Display for TransportError {
 
 impl std::error::Error for TransportError {}
 
+/// When one received frame was where, for a backend that was asked to note it
+/// (`SocketCanBackend::stamps`). The three times split a frame that came late three ways:
+/// late at the adapter (the bus), from the adapter to the kernel's network stack (USB, the
+/// interrupt and its deferred work), and from there to the caller (its wake-up).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stamp {
+    /// The adapter's own receive time, by the adapter's clock. That clock is not the
+    /// system's: the kernel sets it to the system's time when the interface comes up, and
+    /// from then on it runs free. None on an interface that gives none (vcan).
+    pub hw: Option<Duration>,
+    /// When the kernel's network stack had the frame, by the system's clock since the Unix
+    /// epoch. None when the kernel gave none.
+    pub sw: Option<Duration>,
+    /// When `recv` had the frame, by the system's clock since the Unix epoch.
+    pub seen: Duration,
+}
+
 pub trait CanBackend: Send {
     /// Sends one standard-id data frame with an 8-byte payload. `id` must be
     /// at most `0x7FF`; `SocketCanBackend` refuses a larger one.
@@ -131,6 +148,14 @@ pub trait CanBackend: Send {
                 return Ok(None);
             }
         }
+    }
+
+    /// The times of the frame that the last `recv` delivered, from a backend that notes
+    /// them. None from every other backend, and after a `recv` that delivered no frame or
+    /// read one without its times. After a `send_and_wait` that returned true, this is the
+    /// reply's.
+    fn last_stamp(&self) -> Option<Stamp> {
+        None
     }
 
     /// Test support: downcast access to the concrete backend.

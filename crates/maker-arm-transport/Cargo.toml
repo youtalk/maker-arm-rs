@@ -12,4 +12,4 @@ default = []
 socketcan = ["dep:socketcan"]
 
 [dependencies]
-socketcan = { version = "3", optional = true }
+socketcan = { version = "3.6", optional = true }

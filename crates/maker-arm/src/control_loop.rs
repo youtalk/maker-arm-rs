@@ -51,6 +51,39 @@ pub struct TickRecord {
     /// the reply. Infinite where no reply came within `reply_wait_us`, and for a motor that
     /// got no frame this tick.
     pub reply: Vec<f64>,
+    /// Where each motor's reply was when, one entry a motor. Empty unless the backend notes
+    /// the times of its frames (`SocketCanBackend::stamps`); every time of a motor whose
+    /// reply did not come is NaN.
+    pub reply_times: Vec<ReplyTimes>,
+}
+
+/// Three times of one motor's reply, in seconds. `sw` and `seen` are by the system's clock,
+/// counted from the moment the loop had the session's first reply that came with its times.
+/// `hw` is by the adapter's clock, counted from that clock's first stamp in the session: the
+/// two clocks drift apart, so `sw - hw` is the time from the adapter to the kernel plus an
+/// offset that moves slowly. A time that the interface or the kernel did not give is NaN.
+///
+/// A reply that the loop had late was late at the adapter (the gap between two motors'
+/// `hw` is long: the bus), or between the adapter and the kernel's network stack (`sw - hw`
+/// is long: USB, the interrupt and its deferred work), or between the stack and the loop
+/// (`seen - sw` is long: the loop thread's wake-up).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReplyTimes {
+    /// When the adapter received the reply.
+    pub hw: f64,
+    /// When the kernel's network stack had it.
+    pub sw: f64,
+    /// When the loop had it.
+    pub seen: f64,
+}
+
+impl ReplyTimes {
+    /// No reply, or none that came with its times.
+    pub const NONE: ReplyTimes = ReplyTimes {
+        hw: f64::NAN,
+        sw: f64::NAN,
+        seen: f64::NAN,
+    };
 }
 
 /// Ticks the telemetry rings hold: 20 s at 200 Hz. Both rings (the loop's and the tracking
@@ -461,6 +494,7 @@ impl Session {
         self.reply_took.clear();
         self.reply_took
             .resize(self.config().joints.len(), f64::INFINITY);
+        self.reply_times.clear();
         if self.state() != SessionState::Enabled && self.state() != SessionState::Fault {
             return Err(SessionError::WrongState {
                 expected: "Enabled",
@@ -595,6 +629,7 @@ impl Session {
             late: 0.0, // the loop that paces the ticks fills it in
             work: started.elapsed().as_secs_f64(),
             reply: self.reply_took.clone(),
+            reply_times: self.reply_times.clone(),
         };
         Ok(TickOutcome {
             fault: self.fault.clone(),
@@ -677,6 +712,11 @@ impl Session {
             let sent = Instant::now();
             if self.send_to(i, f, false, wait)? {
                 self.reply_took[i] = sent.elapsed().as_secs_f64();
+                if let Some(times) = self.last_reply_times() {
+                    let motors = self.config().joints.len();
+                    self.reply_times.resize(motors, ReplyTimes::NONE);
+                    self.reply_times[i] = times;
+                }
             }
         }
         if grip.is_some() {
