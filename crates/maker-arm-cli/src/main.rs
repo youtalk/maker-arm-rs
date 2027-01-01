@@ -400,6 +400,10 @@ enum Command {
         /// Record every tick of the loop and the tracking controller to this new file
         #[arg(long)]
         telemetry: Option<PathBuf>,
+        /// Read each CAN frame with its receive times and record, for each motor's reply, when
+        /// the adapter, the kernel and the loop had it. Off, the frames are read as always
+        #[arg(long, requires = "telemetry")]
+        stamps: bool,
     },
 }
 
@@ -458,6 +462,7 @@ fn main() -> Result<(), String> {
         persist,
         check,
         telemetry,
+        stamps,
     } = cli.command
     {
         if cli.can.is_some() || cli.sim {
@@ -479,6 +484,7 @@ fn main() -> Result<(), String> {
             socket,
             persist,
             telemetry,
+            stamps,
         };
         return serve::run(&o, check);
     }

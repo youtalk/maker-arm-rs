@@ -94,6 +94,54 @@ fn usage_errors_exit_2() {
 }
 
 #[test]
+fn stamps_need_a_telemetry_file_and_the_simulated_arm_has_none() {
+    // The times only go to the telemetry: the flag without a file is a usage error.
+    let dir = scratch_dir();
+    let (status, out, err) = run_to_exit(serve_command(&dir.join("s.sock"), &["--stamps"]));
+    assert_eq!(status.code(), Some(2));
+    assert!(!out.contains("SERVE_READY"), "{out}");
+    assert!(err.contains("--telemetry"), "{err}");
+    // With a file, the same command line starts on the simulated arm, which has no receive
+    // times: the header says so, and a loop row is as it is without the flag.
+    let tel = dir.join("t.jsonl");
+    let d = Daemon::start_in(
+        dir.clone(),
+        &[
+            "--persist",
+            "--stamps",
+            "--telemetry",
+            tel.to_str().unwrap(),
+        ],
+    );
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    let rows = loop {
+        let text = std::fs::read_to_string(&tel).unwrap_or_default();
+        let rows: Vec<serde_json::Value> = text
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        if rows.iter().any(|r| r["k"] == "l") {
+            break rows;
+        }
+        assert!(std::time::Instant::now() < end, "no loop row: {text}");
+        sleep_ms(20);
+    };
+    drop(d);
+    assert_eq!(rows[0]["k"], "header");
+    assert!(
+        rows[0].get("stamps").is_some_and(|s| s.is_null()),
+        "{}",
+        rows[0]
+    );
+    let row = rows.iter().find(|r| r["k"] == "l").unwrap();
+    assert_eq!(row["reply"].as_array().unwrap().len(), 7);
+    assert!(
+        row.get("reply_hw").is_none() && row.get("reply_seen").is_none(),
+        "{row}"
+    );
+}
+
+#[test]
 fn a_command_moves_the_target_and_the_state_follows() {
     let d = Daemon::start(&[]);
     let (mut c, mut q) = activated(&d);

@@ -3,7 +3,11 @@
 //! `l` a loop row, `t` a tracking row, `d` one drain (the clock pair and both rings' dropped
 //! counts), `m` a mode change. A non-finite value is `null`. A loop row ends with `late`, how
 //! long after its deadline the tick started, `work`, how long the tick took, and `reply`, how
-//! long each motor's reply took (`null` where none came), all in seconds.
+//! long each motor's reply took (`null` where none came), all in seconds. Under
+//! `serve --stamps`, on an interface that gives the times of its frames, three more follow:
+//! `reply_hw`, when the adapter received each motor's reply by the adapter's clock,
+//! `reply_sw`, when the kernel's network stack had it, and `reply_seen`, when the loop had
+//! it (`maker_arm::ReplyTimes`; `null` where there is none). A row without them is as it was.
 //!
 //! The accept loop writes, never the control loop. A write error stops the recording with
 //! one log line and leaves the daemon as it was.
@@ -99,7 +103,7 @@ impl Recorder {
                 .iter()
                 .map(|s| s.fault_word | u32::from(s.fault_flag) << 31)
                 .collect();
-            self.line(&json!({
+            let mut row = json!({
                 "k": "l", "t": r.t, "tick": r.tick, "clamped": r.clamped,
                 "q": m(|s| s.position), "dq": m(|s| s.velocity), "tau": m(|s| s.torque),
                 "temp": m(|s| s.temperature), "fault_bits": fault,
@@ -107,7 +111,16 @@ impl Recorder {
                 "cmd_pos": c(|j| j.pos), "cmd_vel": c(|j| j.vel), "cmd_kp": c(|j| j.kp),
                 "cmd_kd": c(|j| j.kd), "cmd_tau": c(|j| j.tau),
                 "late": r.late, "work": r.work, "reply": r.reply,
-            }));
+            });
+            if !r.reply_times.is_empty() {
+                let times = |f: fn(&maker_arm::ReplyTimes) -> f64| -> Value {
+                    json!(r.reply_times.iter().map(f).collect::<Vec<f64>>())
+                };
+                row["reply_hw"] = times(|t| t.hw);
+                row["reply_sw"] = times(|t| t.sw);
+                row["reply_seen"] = times(|t| t.seen);
+            }
+            self.line(&row);
         }
         for t in trk {
             self.line(&json!({
@@ -136,7 +149,7 @@ impl Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use maker_arm::{JointCommand, MotorState};
+    use maker_arm::{JointCommand, MotorState, ReplyTimes};
 
     fn lines(path: &Path) -> Vec<Value> {
         std::fs::read_to_string(path)
@@ -176,19 +189,54 @@ mod tests {
                 0.0035,
                 f64::INFINITY,
             ],
+            reply_times: Vec::new(),
         };
         let trk = Telemetry {
             tick_t: 1.25,
             gate: 1.0,
             ..Telemetry::default()
         };
+        // The same tick from a backend that notes the times of its frames: the sixth reply
+        // was at the adapter in time and 3 ms on its way to the kernel; the seventh has none.
+        let mut stamped = row.clone();
+        stamped.tick = 251;
+        stamped.reply_times = vec![
+            ReplyTimes {
+                hw: 0.25,
+                sw: 0.2503,
+                seen: 0.2504,
+            };
+            7
+        ];
+        stamped.reply_times[5].sw = 0.2533;
+        stamped.reply_times[5].seen = 0.2534;
+        stamped.reply_times[6] = ReplyTimes::NONE;
         r.mode("holding");
         r.mode("holding"); // unchanged: no second line
-        r.drain(&[row], 3, &[trk], 0);
+        r.drain(&[row, stamped], 3, &[trk], 0);
+        let text = std::fs::read_to_string(&path).unwrap();
         let v = lines(&path);
         std::fs::remove_file(&path).unwrap();
         let kinds: Vec<&str> = v.iter().map(|x| x["k"].as_str().unwrap()).collect();
-        assert_eq!(kinds, ["header", "m", "l", "t", "d"]);
+        assert_eq!(kinds, ["header", "m", "l", "l", "t", "d"]);
+        // A row without the times is as it was: it ends with `reply`.
+        let plain = text.lines().nth(2).unwrap();
+        assert!(
+            plain.ends_with(",null]}") && !plain.contains("reply_hw"),
+            "{plain}"
+        );
+        assert!(v[2].get("reply_seen").is_none());
+        // With them, the three follow `reply` at the end of the row.
+        let keys: Vec<&String> = v[3].as_object().unwrap().keys().collect();
+        let tail: Vec<&str> = keys[keys.len() - 4..].iter().map(|k| k.as_str()).collect();
+        assert_eq!(tail, ["reply", "reply_hw", "reply_sw", "reply_seen"]);
+        assert_eq!(v[3]["reply_hw"][5], 0.25);
+        assert_eq!(v[3]["reply_sw"][5], 0.2533);
+        assert_eq!(v[3]["reply_seen"][5], 0.2534);
+        for key in ["reply_hw", "reply_sw", "reply_seen"] {
+            assert_eq!(v[3][key].as_array().unwrap().len(), 7);
+            assert!(v[3][key][6].is_null(), "{key}");
+        }
         assert_eq!(v[2]["q"].as_array().unwrap().len(), 7);
         assert_eq!(v[2]["q"][0], 0.5);
         assert_eq!(v[2]["cmd_kp"][6], 30.0);
@@ -200,11 +248,11 @@ mod tests {
         assert!(v[2]["reply"][6].is_null());
         // A motor with no feedback yet: the infinite age is null, not a parse error.
         assert!(v[2]["feedback_age"][0].is_null());
-        assert_eq!(v[3]["tick_t"], 1.25);
-        assert_eq!(v[3]["r"].as_array().unwrap().len(), 6);
-        assert_eq!(v[4]["t"], 1.25);
-        assert_eq!(v[4]["dropped_loop"], 3);
-        assert!(v[4]["unix_ns"].as_u64().unwrap() > 0);
+        assert_eq!(v[4]["tick_t"], 1.25);
+        assert_eq!(v[4]["r"].as_array().unwrap().len(), 6);
+        assert_eq!(v[5]["t"], 1.25);
+        assert_eq!(v[5]["dropped_loop"], 3);
+        assert!(v[5]["unix_ns"].as_u64().unwrap() > 0);
     }
 
     #[test]

@@ -815,18 +815,37 @@ impl Daemon {
     }
 }
 
-fn open(interface: &str, config: &ArmConfig) -> Result<Box<dyn CanBackend>, String> {
+/// The backend of `interface`. With `stamps` (`--stamps`) a CAN socket is asked for the
+/// receive times of its frames, and the second value says whether the adapter gives one of
+/// its own. It is None without the flag, when the socket is opened and read exactly as
+/// before the flag existed, and on the simulated arm, which has no such times.
+fn open(
+    interface: &str,
+    config: &ArmConfig,
+    stamps: bool,
+) -> Result<(Box<dyn CanBackend>, Option<bool>), String> {
     if interface == "sim" {
-        return Ok(Box::new(SimArm::new(config)));
+        return Ok((Box::new(SimArm::new(config)), None));
     }
     #[cfg(feature = "socketcan")]
     {
-        let b = maker_arm_transport::SocketCanBackend::open(interface)
+        let mut b = maker_arm_transport::SocketCanBackend::open(interface)
             .map_err(|e| format!("open {interface}: {e}"))?;
-        Ok(Box::new(b))
+        let hw = if stamps {
+            let hw = b
+                .stamps(true)
+                .map_err(|e| format!("--stamps on {interface}: {e}"))?;
+            Some(hw)
+        } else {
+            None
+        };
+        Ok((Box::new(b), hw))
     }
     #[cfg(not(feature = "socketcan"))]
-    Err(format!("{interface}: built without the socketcan feature"))
+    {
+        let _ = stamps;
+        Err(format!("{interface}: built without the socketcan feature"))
+    }
 }
 
 /// `--socket`, else `$XDG_RUNTIME_DIR/maker-arm-<interface>.sock`. Shared by the daemon,
@@ -1148,7 +1167,7 @@ mod grip_tests {
 }
 
 /// What the run was made with: the files as the daemon read them, for the lab's converter.
-fn telemetry_header(o: &ServeOptions, digest: u64) -> serde_json::Value {
+fn telemetry_header(o: &ServeOptions, digest: u64, stamps: Option<bool>) -> serde_json::Value {
     let file = |p: Option<&Path>| -> serde_json::Value {
         p.and_then(|p| std::fs::read(p).ok())
             .and_then(|b| serde_json::from_slice(&b).ok())
@@ -1167,6 +1186,8 @@ fn telemetry_header(o: &ServeOptions, digest: u64) -> serde_json::Value {
         "dynamics_provenance": dynamics["provenance"],
         "residual_path": o.residual.as_ref().map(|p| p.display().to_string()),
         "rt": o.rt,
+        // null: the loop rows have no receive times. Else whether the adapter gives its own.
+        "stamps": stamps.map(|hw| serde_json::json!({"hw": hw})),
     })
 }
 
@@ -1231,7 +1252,21 @@ pub fn run(o: &ServeOptions, check: bool) -> Result<(), String> {
              the motors on their last command"
         ));
     }
-    let session = Session::connect(open(&o.interface, &config)?, config.clone())
+    let (backend, stamps) = open(&o.interface, &config, o.stamps)?;
+    match stamps {
+        Some(true) => log("serve: --stamps: each reply is recorded with the adapter's, the kernel's and the loop's time"),
+        Some(false) => log(&format!(
+            "serve: --stamps: {} gives no receive time of its own; each reply is recorded with \
+             the kernel's and the loop's time",
+            o.interface
+        )),
+        None if o.stamps => log(&format!(
+            "serve: --stamps: {} has no receive times; the telemetry has none",
+            o.interface
+        )),
+        None => {}
+    }
+    let session = Session::connect(backend, config.clone())
         .map_err(|e| format!("connect {}: {e}", o.interface))?;
     if SIGNALED.load(Ordering::Relaxed) {
         return Err("interrupted before the motors were enabled".into());
@@ -1240,7 +1275,7 @@ pub fn run(o: &ServeOptions, check: bool) -> Result<(), String> {
     let mut recorder = o
         .telemetry
         .as_deref()
-        .map(|p| Recorder::create(p, &telemetry_header(o, digest)))
+        .map(|p| Recorder::create(p, &telemetry_header(o, digest, stamps)))
         .transpose()?;
     let rt = o.rt.then_some(RT);
     let (arm, shared) = start(session, ctrl, rt, true).map_err(|e| {

@@ -7,7 +7,7 @@ use maker_arm_transport::{CanBackend, SocketCanBackend};
 use socketcan::{CanFrame, CanSocket, EmbeddedFrame, ExtendedId, Socket, StandardId};
 use std::sync::{mpsc, Mutex, MutexGuard};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// vcan0 is a shared broadcast loopback: every socket bound to it sees every
 /// frame. The rejection tests below assert that *nothing* arrives, so they
@@ -183,4 +183,68 @@ fn listen_waits_on_a_quiet_bus_and_hears_another_socket() {
         Some((id, data))
     );
     assert!(started.elapsed() < Duration::from_millis(500));
+}
+
+fn now() -> Duration {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap()
+}
+
+/// `stamps(true)` reads each frame with its times and leaves the frame as it is. A vcan has
+/// no adapter, so the adapter's time is missing and the kernel's is there: it lies between
+/// the send and the moment `recv` had the frame.
+#[test]
+#[ignore = "needs vcan0"]
+fn stamps_give_the_kernels_receive_time_and_the_same_frames() {
+    let _bus = bus();
+    let mut tx = SocketCanBackend::open("vcan0").expect("open tx");
+    let mut rx = SocketCanBackend::open("vcan0").expect("open rx");
+    let (id, data) = (0x007, [0x80, 0x00, 0x80, 0x00, 0x05, 0x1F, 0x33, 0x33]);
+    let long = Duration::from_millis(500);
+
+    // As opened, no frame has times.
+    tx.send(id, &data).expect("send");
+    assert_eq!(rx.recv(long).expect("recv"), Some((id, data)));
+    assert_eq!(rx.last_stamp(), None);
+
+    let own_clock = rx.stamps(true).expect("stamps on");
+    assert!(!own_clock, "a vcan has no adapter clock");
+    for _ in 0..3 {
+        let before = now();
+        tx.send(id, &data).expect("send");
+        assert_eq!(rx.recv(long).expect("recv"), Some((id, data)));
+        let after = now();
+        let stamp = rx.last_stamp().expect("the frame's times");
+        assert_eq!(stamp.hw, None);
+        let kernel = stamp.sw.expect("the kernel's time");
+        assert!(
+            before <= kernel && kernel <= stamp.seen,
+            "{before:?} {stamp:?}"
+        );
+        assert!(stamp.seen <= after, "{stamp:?} {after:?}");
+    }
+
+    // A read that times out delivers no frame and leaves no times behind.
+    let started = Instant::now();
+    assert_eq!(rx.recv(Duration::from_millis(20)).expect("recv"), None);
+    assert!(started.elapsed() < long, "the timeout still ends the read");
+    assert_eq!(rx.last_stamp(), None);
+
+    // A poll reads the frame without its times.
+    tx.send(id, &data).expect("send");
+    thread::sleep(Duration::from_millis(20));
+    assert_eq!(rx.recv(Duration::ZERO).expect("poll"), Some((id, data)));
+    assert_eq!(rx.last_stamp(), None);
+
+    // A frame that `recv` does not deliver leaves none either.
+    let ext = CanFrame::new(ExtendedId::new(0x123).unwrap(), &data).unwrap();
+    let raw = CanSocket::open("vcan0").expect("open raw");
+    raw.write_frame(&ext).expect("send extended");
+    assert_eq!(rx.recv(Duration::from_millis(20)).expect("recv"), None);
+    assert_eq!(rx.last_stamp(), None);
+
+    // Off again, the frames come as when the socket was opened.
+    assert!(!rx.stamps(false).expect("stamps off"));
+    tx.send(id, &data).expect("send");
+    assert_eq!(rx.recv(long).expect("recv"), Some((id, data)));
+    assert_eq!(rx.last_stamp(), None);
 }
